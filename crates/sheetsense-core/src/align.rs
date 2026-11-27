@@ -1,0 +1,2365 @@
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+
+use crate::index::IndexPair;
+use crate::mover::detect_moved_pairs;
+use crate::options::{CompareOptions, HeaderMode, MoveDisplayStrategy, Unit};
+use crate::table::{cells_equal, normalize_cell, DenseTable, InternedPair, TableView};
+
+/// Complete output of the 4-stage tabular column and row alignment engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AlignmentResult {
+    /// Primary column-name header row index in the left (old) table, if detected or configured.
+    pub key_row_left: Option<usize>,
+    /// Primary column-name header row index in the right (new) table, if detected or configured.
+    pub key_row_right: Option<usize>,
+    /// Number of frozen header rows (`0..frozen_rows_left`) at the top of the left table.
+    pub frozen_rows_left: usize,
+    /// Number of frozen header rows (`0..frozen_rows_right`) at the top of the right table.
+    pub frozen_rows_right: usize,
+    /// Unified column alignment units ordered under `MoveDisplayStrategy::FollowTarget`.
+    pub col_units_follow: Vec<Unit>,
+    /// Per-column flag indicating whether the column in `col_units_follow` moved.
+    pub col_moved_flags: Vec<bool>,
+    /// Per-column flag indicating whether the column in `col_units_follow` was renamed.
+    pub col_renamed_flags: Vec<bool>,
+    /// Per-column flag indicating whether the column in `col_units_follow` is excluded via `ignored_columns`.
+    pub col_ignored_flags: Vec<bool>,
+    /// Unified row alignment units (frozen headers followed by data rows) under `FollowTarget`.
+    pub row_units_follow: Vec<Unit>,
+    /// Per-row flag indicating whether the row in `row_units_follow` moved.
+    pub row_moved_flags: Vec<bool>,
+    /// Per-row flag indicating whether the row in `row_units_follow` belongs to the frozen header zone.
+    pub row_is_header: Vec<bool>,
+}
+
+impl AlignmentResult {
+    fn empty() -> Self {
+        Self {
+            key_row_left: None,
+            key_row_right: None,
+            frozen_rows_left: 0,
+            frozen_rows_right: 0,
+            col_units_follow: Vec::new(),
+            col_moved_flags: Vec::new(),
+            col_renamed_flags: Vec::new(),
+            col_ignored_flags: Vec::new(),
+            row_units_follow: Vec::new(),
+            row_moved_flags: Vec::new(),
+            row_is_header: Vec::new(),
+        }
+    }
+}
+
+/// Merges right-present alignment units (`remotes`, sorted by `right` ascending) with pure deletions
+/// (`locals`, sorted by `left` ascending) using the Stationary-Barrier rule.
+///
+/// A deleted unit `locals[at_l]` is emitted before `remotes[at_r]` **only** when `remotes[at_r]`
+/// is a stationary (`!is_moved`) bilateral match whose `left` index strictly exceeds `locals[at_l].left`.
+/// This prevents an upward-moved row/column (e.g. row 100 moved to row 2) from prematurely dragging
+/// intermediate deleted rows (e.g. deleted row 50) upward with it.
+pub fn stationary_barrier_merge(
+    remotes: &[(Unit, bool)],
+    locals: &[Unit],
+) -> (Vec<Unit>, Vec<bool>) {
+    let total = remotes.len().saturating_add(locals.len());
+    let mut units = Vec::with_capacity(total);
+    let mut moved_flags = Vec::with_capacity(total);
+
+    let mut at_r = 0usize;
+    let mut at_l = 0usize;
+
+    while let (Some(&(ur, is_moved)), Some(&ul)) = (remotes.get(at_r), locals.get(at_l)) {
+        let emit_local = !is_moved
+            && match (ur.left, ul.left) {
+                (Some(l_r), Some(l_l)) => l_r > l_l,
+                _ => false,
+            };
+        if emit_local {
+            units.push(ul);
+            moved_flags.push(false);
+            at_l += 1;
+        } else {
+            units.push(ur);
+            moved_flags.push(is_moved);
+            at_r += 1;
+        }
+    }
+
+    if let Some(rest_r) = remotes.get(at_r..) {
+        for &(ur, is_moved) in rest_r {
+            units.push(ur);
+            moved_flags.push(is_moved);
+        }
+    }
+
+    if let Some(rest_l) = locals.get(at_l..) {
+        for &ul in rest_l {
+            units.push(ul);
+            moved_flags.push(false);
+        }
+    }
+
+    (units, moved_flags)
+}
+
+/// Adapts a `FollowTarget` unit sequence into the requested `MoveDisplayStrategy`.
+///
+/// - `MoveDisplayStrategy::FollowTarget`: clones the unified units and moved flags directly.
+/// - `MoveDisplayStrategy::SplitDeleteInsert`: decomposes moved bilateral units `(Some(l), Some(r))`
+///   into a pure deletion `Unit::deleted(l)` and a pure insertion `Unit::inserted(r)`, re-sorts
+///   `remotes` by `right` and `locals` by `left`, and runs `stationary_barrier_merge`.
+///   Both left physical indices and right physical indices in the output are strictly monotonic.
+pub fn units_for_strategy(
+    units_follow: &[Unit],
+    moved_flags: &[bool],
+    strategy: MoveDisplayStrategy,
+) -> (Vec<Unit>, Vec<bool>) {
+    match strategy {
+        MoveDisplayStrategy::FollowTarget => {
+            let flags = (0..units_follow.len())
+                .map(|i| moved_flags.get(i).copied().unwrap_or(false))
+                .collect();
+            (units_follow.to_vec(), flags)
+        }
+        MoveDisplayStrategy::SplitDeleteInsert => {
+            if !moved_flags.iter().any(|&m| m) {
+                return (units_follow.to_vec(), vec![false; units_follow.len()]);
+            }
+
+            let mut remotes: Vec<(Unit, bool)> = Vec::with_capacity(units_follow.len());
+            let mut locals: Vec<Unit> = Vec::new();
+
+            for (i, &unit) in units_follow.iter().enumerate() {
+                let is_moved = moved_flags.get(i).copied().unwrap_or(false);
+                if is_moved {
+                    if let (Some(l), Some(r)) = (unit.left, unit.right) {
+                        remotes.push((Unit::inserted(r), false));
+                        locals.push(Unit::deleted(l));
+                        continue;
+                    }
+                }
+                if unit.right.is_some() {
+                    remotes.push((unit, false));
+                } else if let Some(l) = unit.left {
+                    locals.push(Unit::deleted(l));
+                }
+            }
+
+            remotes.sort_by_key(|(u, _)| u.right.unwrap_or(usize::MAX));
+            locals.sort_by_key(|u| u.left.unwrap_or(usize::MAX));
+
+            stationary_barrier_merge(&remotes, &locals)
+        }
+    }
+}
+
+/// Aligns two tables across all 4 SheetSense stages:
+/// 0. Empty / degenerate boundary short-circuit.
+/// 1. Header detection (including Luban `##` multi-row metadata freezing) & two-level column alignment.
+/// 2. Multi-subset high-cardinality unique key indexing with `f64` quality gating.
+/// 3. 4-pass forward/backward neighbor propagation (+ unordered hash bucket fallback when `!ordered`).
+/// 4. Minimum-block `Mover` detection + `stationary_barrier_merge` unified ordering.
+pub fn align_tables(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    options: &CompareOptions,
+) -> AlignmentResult {
+    // Stage 0: Empty short-circuit
+    let a_empty = left.is_effectively_empty();
+    let b_empty = right.is_effectively_empty();
+    if a_empty && b_empty {
+        return AlignmentResult::empty();
+    }
+    if a_empty {
+        let wb = right.width();
+        let hb = right.height();
+        return AlignmentResult {
+            key_row_left: None,
+            key_row_right: None,
+            frozen_rows_left: 0,
+            frozen_rows_right: 0,
+            col_units_follow: (0..wb).map(Unit::inserted).collect(),
+            col_moved_flags: vec![false; wb],
+            col_renamed_flags: vec![false; wb],
+            col_ignored_flags: vec![false; wb],
+            row_units_follow: (0..hb).map(Unit::inserted).collect(),
+            row_moved_flags: vec![false; hb],
+            row_is_header: vec![false; hb],
+        };
+    }
+    if b_empty {
+        let wa = left.width();
+        let ha = left.height();
+        return AlignmentResult {
+            key_row_left: None,
+            key_row_right: None,
+            frozen_rows_left: 0,
+            frozen_rows_right: 0,
+            col_units_follow: (0..wa).map(Unit::deleted).collect(),
+            col_moved_flags: vec![false; wa],
+            col_renamed_flags: vec![false; wa],
+            col_ignored_flags: vec![false; wa],
+            row_units_follow: (0..ha).map(Unit::deleted).collect(),
+            row_moved_flags: vec![false; ha],
+            row_is_header: vec![false; ha],
+        };
+    }
+
+    // Stage 1: Header detection & Two-level column alignment
+    let hdr = detect_headers(left, right, options);
+    let col_align = align_columns(left, right, &hdr, options);
+
+    // Stage 2a: Frozen header row alignment
+    let hdr_row_units = align_frozen_header_rows(&hdr, left, right, options);
+    let hdr_len = hdr_row_units.len();
+
+    // Stages 2b, 3, 4: Data row alignment & unified ordering
+    let (data_row_units, data_row_moved) = align_data_rows(left, right, &hdr, &col_align, options);
+
+    let total_rows = hdr_len.saturating_add(data_row_units.len());
+    let mut row_units_follow = Vec::with_capacity(total_rows);
+    let mut row_moved_flags = Vec::with_capacity(total_rows);
+    let mut row_is_header = Vec::with_capacity(total_rows);
+
+    for unit in hdr_row_units {
+        row_units_follow.push(unit);
+        row_moved_flags.push(false);
+        row_is_header.push(true);
+    }
+    for (unit, is_moved) in data_row_units.into_iter().zip(data_row_moved) {
+        row_units_follow.push(unit);
+        row_moved_flags.push(is_moved);
+        row_is_header.push(false);
+    }
+
+    AlignmentResult {
+        key_row_left: hdr.key_row_left,
+        key_row_right: hdr.key_row_right,
+        frozen_rows_left: hdr.frozen_rows_left,
+        frozen_rows_right: hdr.frozen_rows_right,
+        col_units_follow: col_align.units_follow,
+        col_moved_flags: col_align.moved_flags,
+        col_renamed_flags: col_align.renamed_flags,
+        col_ignored_flags: col_align.ignored_flags,
+        row_units_follow,
+        row_moved_flags,
+        row_is_header,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeaderDetection {
+    key_row_left: Option<usize>,
+    key_row_right: Option<usize>,
+    frozen_rows_left: usize,
+    frozen_rows_right: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+enum ColOccurrence {
+    #[default]
+    Absent,
+    Unique(usize),
+    Duplicate(Vec<usize>),
+}
+
+impl ColOccurrence {
+    fn record(&mut self, col: usize) {
+        match self {
+            Self::Absent => *self = Self::Unique(col),
+            Self::Unique(first) => *self = Self::Duplicate(vec![*first, col]),
+            Self::Duplicate(cols) => cols.push(col),
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::Unique(_) => 1,
+            Self::Duplicate(cols) => cols.len(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RowHeaderProfile {
+    occ: FxHashMap<String, ColOccurrence>,
+    populated: usize,
+    has_numeric: bool,
+    starts_with_meta: bool,
+}
+
+fn is_pure_number(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.parse::<f64>().is_ok_and(|v| v.is_finite())
+}
+
+fn col0_starts_with_prefix(table: &dyn TableView, row: usize, prefix: &str) -> bool {
+    !prefix.is_empty()
+        && table
+            .cell(0, row)
+            .is_some_and(|s| s.trim_start().starts_with(prefix))
+}
+
+fn build_row_profile(
+    table: &dyn TableView,
+    row: usize,
+    meta_prefix: Option<&str>,
+    options: &CompareOptions,
+) -> RowHeaderProfile {
+    let w = table.width();
+    let mut occ: FxHashMap<String, ColOccurrence> = FxHashMap::default();
+    let mut populated = 0usize;
+    let mut has_numeric = false;
+
+    for col in 0..w {
+        let raw = table.cell(col, row).unwrap_or("");
+        let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+        if !norm.trim().is_empty() {
+            populated += 1;
+            if is_pure_number(raw) {
+                has_numeric = true;
+            }
+            occ.entry(norm.into_owned()).or_default().record(col);
+        }
+    }
+
+    let starts_with_meta = meta_prefix.is_some_and(|pfx| col0_starts_with_prefix(table, row, pfx));
+
+    RowHeaderProfile {
+        occ,
+        populated,
+        has_numeric,
+        starts_with_meta,
+    }
+}
+
+fn extend_meta_frozen_rows(
+    table: &dyn TableView,
+    key_row: usize,
+    height: usize,
+    meta_prefix: Option<&str>,
+) -> usize {
+    let mut hdr_end = key_row.saturating_add(1).min(height);
+    if let Some(pfx) = meta_prefix.filter(|s| !s.is_empty()) {
+        while hdr_end < height && col0_starts_with_prefix(table, hdr_end, pfx) {
+            hdr_end += 1;
+        }
+    }
+    hdr_end
+}
+
+fn detect_headers(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    options: &CompareOptions,
+) -> HeaderDetection {
+    let ha = left.height();
+    let hb = right.height();
+
+    match &options.header_mode {
+        HeaderMode::None => HeaderDetection {
+            key_row_left: None,
+            key_row_right: None,
+            frozen_rows_left: 0,
+            frozen_rows_right: 0,
+        },
+        &HeaderMode::SingleRow(r) => {
+            let kr_a = (r < ha).then_some(r);
+            let kr_b = (r < hb).then_some(r);
+            HeaderDetection {
+                key_row_left: kr_a,
+                key_row_right: kr_b,
+                frozen_rows_left: if kr_a.is_some() { r + 1 } else { 0 },
+                frozen_rows_right: if kr_b.is_some() { r + 1 } else { 0 },
+            }
+        }
+        &HeaderMode::MultiRow {
+            key_row,
+            frozen_rows,
+        } => {
+            let kr_a = (key_row < ha).then_some(key_row);
+            let kr_b = (key_row < hb).then_some(key_row);
+            let min_a = if kr_a.is_some() {
+                frozen_rows.max(key_row.saturating_add(1))
+            } else {
+                frozen_rows
+            };
+            let min_b = if kr_b.is_some() {
+                frozen_rows.max(key_row.saturating_add(1))
+            } else {
+                frozen_rows
+            };
+            HeaderDetection {
+                key_row_left: kr_a,
+                key_row_right: kr_b,
+                frozen_rows_left: min_a.min(ha),
+                frozen_rows_right: min_b.min(hb),
+            }
+        }
+        HeaderMode::Auto { meta_prefix } => {
+            let meta_pfx = meta_prefix.as_deref().filter(|s| !s.is_empty());
+            let scan_a = 5usize.min(ha);
+            let scan_b = 5usize.min(hb);
+            if scan_a == 0 || scan_b == 0 {
+                return HeaderDetection {
+                    key_row_left: None,
+                    key_row_right: None,
+                    frozen_rows_left: 0,
+                    frozen_rows_right: 0,
+                };
+            }
+
+            let profiles_a: Vec<RowHeaderProfile> = (0..scan_a)
+                .map(|ra| build_row_profile(left, ra, meta_pfx, options))
+                .collect();
+            let profiles_b: Vec<RowHeaderProfile> = (0..scan_b)
+                .map(|rb| build_row_profile(right, rb, meta_pfx, options))
+                .collect();
+
+            #[derive(Debug, Clone, Copy)]
+            struct PairMetrics {
+                ra: usize,
+                rb: usize,
+                ct: usize,
+                dup_matches: usize,
+                matched_non_numeric: usize,
+                has_numeric: bool,
+            }
+
+            let mut candidates: Vec<PairMetrics> = Vec::with_capacity(scan_a * scan_b);
+            for (ra, pa) in profiles_a.iter().enumerate() {
+                for (rb, pb) in profiles_b.iter().enumerate() {
+                    let mut ct = 0usize;
+                    let mut dup_matches = 0usize;
+                    let mut matched_non_numeric = 0usize;
+                    for (name, occ_a) in &pa.occ {
+                        let occ_b = pb.occ.get(name).unwrap_or(&ColOccurrence::Absent);
+                        let cnt_a = occ_a.count();
+                        let cnt_b = occ_b.count();
+                        if cnt_a > 0 && cnt_b > 0 {
+                            let m = cnt_a.min(cnt_b);
+                            if !is_pure_number(name) {
+                                matched_non_numeric += m;
+                            }
+                            if matches!(
+                                (occ_a, occ_b),
+                                (ColOccurrence::Unique(_), ColOccurrence::Unique(_))
+                            ) {
+                                ct += 1;
+                            } else {
+                                dup_matches += m;
+                            }
+                        }
+                    }
+                    candidates.push(PairMetrics {
+                        ra,
+                        rb,
+                        ct,
+                        dup_matches,
+                        matched_non_numeric,
+                        has_numeric: pa.has_numeric || pb.has_numeric,
+                    });
+                }
+            }
+
+            // Check if (0, 0) should be preferred directly (anti-trap for renamed/duplicated headers
+            // or Luban `##var` rows followed by `##type` rows with repeated type names).
+            let chosen_pair: Option<(usize, usize)> = if let (Some(p0_a), Some(p0_b), Some(c00)) = (
+                profiles_a.first(),
+                profiles_b.first(),
+                candidates.iter().find(|c| c.ra == 0 && c.rb == 0),
+            ) {
+                let min_w = left.width().min(right.width());
+                let half_pop = min_w.saturating_add(1) / 2;
+                let not_single_cell_banner = if min_w <= 1 {
+                    p0_a.populated >= 1 && p0_b.populated >= 1
+                } else {
+                    p0_a.populated >= 2
+                        && p0_b.populated >= 2
+                        && p0_a.populated >= half_pop
+                        && p0_b.populated >= half_pop
+                };
+                let later_strictly_better_no_num = candidates.iter().any(|c| {
+                    (c.ra > 0 || c.rb > 0)
+                        && !c.has_numeric
+                        && c.matched_non_numeric > c00.matched_non_numeric
+                });
+
+                let meta_row0_match = (p0_a.starts_with_meta || p0_b.starts_with_meta)
+                    && c00.matched_non_numeric >= 1;
+                let clean_row0_header = c00.matched_non_numeric >= 1
+                    && !c00.has_numeric
+                    && (not_single_cell_banner || !later_strictly_better_no_num);
+
+                if meta_row0_match || clean_row0_header {
+                    Some((0, 0))
+                } else {
+                    candidates
+                        .iter()
+                        .filter(|c| c.matched_non_numeric >= 1)
+                        .max_by_key(|c| {
+                            (
+                                !c.has_numeric,
+                                c.matched_non_numeric,
+                                c.ct,
+                                c.dup_matches,
+                                Reverse(c.ra + c.rb),
+                                Reverse(c.ra),
+                                Reverse(c.rb),
+                            )
+                        })
+                        .map(|c| (c.ra, c.rb))
+                }
+            } else {
+                None
+            };
+
+            if let Some((ra_best, rb_best)) = chosen_pair {
+                let ha_hdr = extend_meta_frozen_rows(left, ra_best, ha, meta_pfx);
+                let hb_hdr = extend_meta_frozen_rows(right, rb_best, hb, meta_pfx);
+                HeaderDetection {
+                    key_row_left: Some(ra_best),
+                    key_row_right: Some(rb_best),
+                    frozen_rows_left: ha_hdr,
+                    frozen_rows_right: hb_hdr,
+                }
+            } else {
+                // No non-numeric header name matched across the top 5 rows.
+                // Fallback to SingleRow(0) if row 0 on both sides consists of non-numeric text
+                // (e.g., all columns were renamed), or None if row 0 contains pure numeric data.
+                let row0_textual = match (profiles_a.first(), profiles_b.first()) {
+                    (Some(pa), Some(pb)) => {
+                        pa.populated > 0 && pb.populated > 0 && !pa.has_numeric && !pb.has_numeric
+                    }
+                    _ => false,
+                };
+                if row0_textual {
+                    let ha_hdr = extend_meta_frozen_rows(left, 0, ha, meta_pfx);
+                    let hb_hdr = extend_meta_frozen_rows(right, 0, hb, meta_pfx);
+                    HeaderDetection {
+                        key_row_left: Some(0),
+                        key_row_right: Some(0),
+                        frozen_rows_left: ha_hdr,
+                        frozen_rows_right: hb_hdr,
+                    }
+                } else {
+                    HeaderDetection {
+                        key_row_left: None,
+                        key_row_right: None,
+                        frozen_rows_left: 0,
+                        frozen_rows_right: 0,
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ColumnAlignment {
+    units_follow: Vec<Unit>,
+    moved_flags: Vec<bool>,
+    renamed_flags: Vec<bool>,
+    ignored_flags: Vec<bool>,
+}
+
+struct ColumnDataRange<'a> {
+    left: &'a dyn TableView,
+    ha_hdr: usize,
+    ha: usize,
+    right: &'a dyn TableView,
+    hb_hdr: usize,
+    hb: usize,
+    options: &'a CompareOptions,
+}
+
+/// Computes the non-empty cell data overlap ratio in `f64` between column `ca` of `left`
+/// and column `cb` of `right` over their respective data regions.
+fn column_data_overlap_ratio(ctx: &ColumnDataRange<'_>, ca: usize, cb: usize) -> f64 {
+    let mut non_empty_a = 0usize;
+    let mut multiset_a: FxHashMap<String, usize> = FxHashMap::default();
+
+    for ra in ctx.ha_hdr..ctx.ha {
+        let raw = ctx.left.cell(ca, ra).unwrap_or("");
+        let norm = normalize_cell(raw, ctx.options.ignore_whitespace, ctx.options.ignore_case);
+        if !norm.trim().is_empty() {
+            non_empty_a += 1;
+            *multiset_a.entry(norm.into_owned()).or_insert(0) += 1;
+        }
+    }
+
+    let mut non_empty_b = 0usize;
+    let mut multiset_overlap = 0usize;
+    for rb in ctx.hb_hdr..ctx.hb {
+        let raw = ctx.right.cell(cb, rb).unwrap_or("");
+        let norm = normalize_cell(raw, ctx.options.ignore_whitespace, ctx.options.ignore_case);
+        if !norm.trim().is_empty() {
+            non_empty_b += 1;
+            if let Some(cnt) = multiset_a.get_mut(norm.as_ref()) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    multiset_overlap += 1;
+                }
+            }
+        }
+    }
+
+    let max_non_empty = non_empty_a.max(non_empty_b);
+    if max_non_empty == 0 {
+        return 0.0_f64;
+    }
+
+    let common_rows = ctx
+        .ha
+        .saturating_sub(ctx.ha_hdr)
+        .min(ctx.hb.saturating_sub(ctx.hb_hdr));
+    let mut pos_matches = 0usize;
+    for offset in 0..common_rows {
+        let ra = ctx.ha_hdr + offset;
+        let rb = ctx.hb_hdr + offset;
+        let sa = ctx.left.cell(ca, ra).unwrap_or("");
+        let sb = ctx.right.cell(cb, rb).unwrap_or("");
+        let norm_a = normalize_cell(sa, ctx.options.ignore_whitespace, ctx.options.ignore_case);
+        if !norm_a.trim().is_empty() && cells_equal(sa, sb, ctx.options) {
+            pos_matches += 1;
+        }
+    }
+
+    let denom = max_non_empty as f64;
+    let pos_ratio = (pos_matches as f64) / denom;
+    let multiset_ratio = (multiset_overlap as f64) / denom;
+    pos_ratio.max(multiset_ratio)
+}
+
+fn align_columns(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    hdr: &HeaderDetection,
+    options: &CompareOptions,
+) -> ColumnAlignment {
+    let wa = left.width();
+    let wb = right.width();
+    let ha = left.height();
+    let hb = right.height();
+
+    let mut col_a_to_b: Vec<Option<usize>> = vec![None; wa];
+    let mut col_b_to_a: Vec<Option<usize>> = vec![None; wb];
+    let mut renamed_b: Vec<bool> = vec![false; wb];
+
+    let data_ctx = ColumnDataRange {
+        left,
+        ha_hdr: hdr.frozen_rows_left,
+        ha,
+        right,
+        hb_hdr: hdr.frozen_rows_right,
+        hb,
+        options,
+    };
+
+    let names_a: Option<Vec<String>> = hdr.key_row_left.map(|kr_a| {
+        (0..wa)
+            .map(|ca| {
+                let raw = left.cell(ca, kr_a).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case).into_owned()
+            })
+            .collect()
+    });
+    let names_b: Option<Vec<String>> = hdr.key_row_right.map(|kr_b| {
+        (0..wb)
+            .map(|cb| {
+                let raw = right.cell(cb, kr_b).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case).into_owned()
+            })
+            .collect()
+    });
+
+    if let (Some(na), Some(nb), Some(kr_a), Some(kr_b)) =
+        (&names_a, &names_b, hdr.key_row_left, hdr.key_row_right)
+    {
+        // Level 1: Exact unique non-empty header name matching.
+        let mut occ_a: FxHashMap<&str, ColOccurrence> = FxHashMap::default();
+        let mut occ_b: FxHashMap<&str, ColOccurrence> = FxHashMap::default();
+
+        for (ca, name) in na.iter().enumerate() {
+            if !name.trim().is_empty() {
+                occ_a.entry(name.as_str()).or_default().record(ca);
+            }
+        }
+        for (cb, name) in nb.iter().enumerate() {
+            if !name.trim().is_empty() {
+                occ_b.entry(name.as_str()).or_default().record(cb);
+            }
+        }
+
+        for (ca, name) in na.iter().enumerate() {
+            if !name.trim().is_empty() {
+                if let (Some(&ColOccurrence::Unique(_)), Some(&ColOccurrence::Unique(cb))) =
+                    (occ_a.get(name.as_str()), occ_b.get(name.as_str()))
+                {
+                    if let (Some(slot_a), Some(slot_b)) =
+                        (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                    {
+                        *slot_a = Some(cb);
+                        *slot_b = Some(ca);
+                    }
+                }
+            }
+        }
+
+        // Level 2: Stationary-anchor gap fallback (prevents inverted gap bounds when a column moved).
+        let mut level1_pairs: Vec<(usize, usize)> = Vec::new();
+        for (cb, maybe_ca) in col_b_to_a.iter().copied().enumerate() {
+            if let Some(ca) = maybe_ca {
+                level1_pairs.push((ca, cb));
+            }
+        }
+        let level1_moved = detect_moved_pairs(&level1_pairs);
+        let stationary_anchors: Vec<(usize, usize)> = level1_pairs
+            .into_iter()
+            .zip(level1_moved)
+            .filter_map(|(pair, is_moved)| (!is_moved).then_some(pair))
+            .collect();
+
+        let mut start_a = 0usize;
+        let mut start_b = 0usize;
+        for (anc_a, anc_b) in stationary_anchors
+            .into_iter()
+            .chain(std::iter::once((wa, wb)))
+        {
+            let gap_a: Vec<usize> = (start_a..anc_a)
+                .filter(|&ca| col_a_to_b.get(ca).copied().flatten().is_none())
+                .collect();
+            let gap_b: Vec<usize> = (start_b..anc_b)
+                .filter(|&cb| col_b_to_a.get(cb).copied().flatten().is_none())
+                .collect();
+
+            // 2.1: Pair same-name columns (including duplicate names and empty `""` headers) in relative order.
+            let mut queues_b: FxHashMap<&str, VecDeque<usize>> = FxHashMap::default();
+            for &cb in &gap_b {
+                if let Some(name) = nb.get(cb) {
+                    queues_b.entry(name.as_str()).or_default().push_back(cb);
+                }
+            }
+            for &ca in &gap_a {
+                if let Some(name) = na.get(ca) {
+                    if let Some(q) = queues_b.get_mut(name.as_str()) {
+                        if let Some(cb) = q.pop_front() {
+                            if let (Some(slot_a), Some(slot_b)) =
+                                (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                            {
+                                *slot_a = Some(cb);
+                                *slot_b = Some(ca);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2.2: Greedy column-rename pairing on remaining unpaired columns in the same gap (`overlap > 0.5`).
+            let rem_a: Vec<usize> = gap_a
+                .into_iter()
+                .filter(|&ca| col_a_to_b.get(ca).copied().flatten().is_none())
+                .collect();
+            let rem_b: Vec<usize> = gap_b
+                .into_iter()
+                .filter(|&cb| col_b_to_a.get(cb).copied().flatten().is_none())
+                .collect();
+
+            if !rem_a.is_empty() && !rem_b.is_empty() {
+                let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
+                for &ca in &rem_a {
+                    for &cb in &rem_b {
+                        let ratio = column_data_overlap_ratio(&data_ctx, ca, cb);
+                        if ratio > 0.5_f64 {
+                            candidates.push((ca, cb, ratio));
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    b.2.total_cmp(&a.2)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+
+                for (ca, cb, _) in candidates {
+                    if col_a_to_b.get(ca).copied().flatten().is_none()
+                        && col_b_to_a.get(cb).copied().flatten().is_none()
+                    {
+                        if let (Some(slot_a), Some(slot_b)) =
+                            (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                        {
+                            *slot_a = Some(cb);
+                            *slot_b = Some(ca);
+                            let raw_a = left.cell(ca, kr_a).unwrap_or("");
+                            let raw_b = right.cell(cb, kr_b).unwrap_or("");
+                            if !cells_equal(raw_a, raw_b, options) {
+                                if let Some(ren) = renamed_b.get_mut(cb) {
+                                    *ren = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            start_a = anc_a.saturating_add(1);
+            start_b = anc_b.saturating_add(1);
+        }
+
+        // Residual non-empty duplicate header pairing across gaps (e.g. when a 1-column move tied in Level 1).
+        let mut residual_b: FxHashMap<&str, VecDeque<usize>> = FxHashMap::default();
+        for (cb, name) in nb.iter().enumerate() {
+            if !name.trim().is_empty() && col_b_to_a.get(cb).copied().flatten().is_none() {
+                residual_b.entry(name.as_str()).or_default().push_back(cb);
+            }
+        }
+        if !residual_b.is_empty() {
+            for (ca, name) in na.iter().enumerate() {
+                if !name.trim().is_empty() && col_a_to_b.get(ca).copied().flatten().is_none() {
+                    if let Some(q) = residual_b.get_mut(name.as_str()) {
+                        if let Some(cb) = q.pop_front() {
+                            if let (Some(slot_a), Some(slot_b)) =
+                                (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                            {
+                                *slot_a = Some(cb);
+                                *slot_b = Some(ca);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Headerless mode (`HeaderMode::None` or pure numeric matrix fallback):
+        // 1) Greedily pair columns with data overlap `> 0.5_f64` (preferring same column index on ties).
+        let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
+        for ca in 0..wa {
+            for cb in 0..wb {
+                let ratio = column_data_overlap_ratio(&data_ctx, ca, cb);
+                if ratio > 0.5_f64 {
+                    candidates.push((ca, cb, ratio));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0 != a.1).cmp(&(b.0 != b.1)))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (ca, cb, _) in candidates {
+            if col_a_to_b.get(ca).copied().flatten().is_none()
+                && col_b_to_a.get(cb).copied().flatten().is_none()
+            {
+                if let (Some(slot_a), Some(slot_b)) =
+                    (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                {
+                    *slot_a = Some(cb);
+                    *slot_b = Some(ca);
+                }
+            }
+        }
+
+        // 2) Within stationary gaps between high-overlap columns, pair remaining columns 1-to-1 positionally.
+        let mut anchor_pairs: Vec<(usize, usize)> = Vec::new();
+        for (cb, maybe_ca) in col_b_to_a.iter().copied().enumerate() {
+            if let Some(ca) = maybe_ca {
+                anchor_pairs.push((ca, cb));
+            }
+        }
+        let anchor_moved = detect_moved_pairs(&anchor_pairs);
+        let stationary_anchors: Vec<(usize, usize)> = anchor_pairs
+            .into_iter()
+            .zip(anchor_moved)
+            .filter_map(|(pair, is_moved)| (!is_moved).then_some(pair))
+            .collect();
+
+        let mut start_a = 0usize;
+        let mut start_b = 0usize;
+        for (anc_a, anc_b) in stationary_anchors
+            .into_iter()
+            .chain(std::iter::once((wa, wb)))
+        {
+            let gap_a: Vec<usize> = (start_a..anc_a)
+                .filter(|&ca| col_a_to_b.get(ca).copied().flatten().is_none())
+                .collect();
+            let gap_b: Vec<usize> = (start_b..anc_b)
+                .filter(|&cb| col_b_to_a.get(cb).copied().flatten().is_none())
+                .collect();
+
+            for (&ca, &cb) in gap_a.iter().zip(gap_b.iter()) {
+                if let (Some(slot_a), Some(slot_b)) =
+                    (col_a_to_b.get_mut(ca), col_b_to_a.get_mut(cb))
+                {
+                    *slot_a = Some(cb);
+                    *slot_b = Some(ca);
+                }
+            }
+
+            start_a = anc_a.saturating_add(1);
+            start_b = anc_b.saturating_add(1);
+        }
+    }
+
+    // Order all columns using `detect_moved_pairs` + `stationary_barrier_merge`.
+    let mut matched_col_pairs: Vec<(usize, usize)> = Vec::with_capacity(wb);
+    for (cb, maybe_ca) in col_b_to_a.iter().copied().enumerate() {
+        if let Some(ca) = maybe_ca {
+            matched_col_pairs.push((ca, cb));
+        }
+    }
+    let matched_moved = detect_moved_pairs(&matched_col_pairs);
+
+    let mut remotes: Vec<(Unit, bool)> = Vec::with_capacity(wb);
+    let mut matched_idx = 0usize;
+    for (cb, maybe_ca) in col_b_to_a.iter().copied().enumerate() {
+        if let Some(ca) = maybe_ca {
+            let is_moved = matched_moved.get(matched_idx).copied().unwrap_or(false);
+            matched_idx += 1;
+            remotes.push((Unit::matched(ca, cb), is_moved));
+        } else {
+            remotes.push((Unit::inserted(cb), false));
+        }
+    }
+
+    let mut locals: Vec<Unit> = Vec::new();
+    for (ca, maybe_cb) in col_a_to_b.iter().copied().enumerate() {
+        if maybe_cb.is_none() {
+            locals.push(Unit::deleted(ca));
+        }
+    }
+
+    let (units_follow, moved_flags) = stationary_barrier_merge(&remotes, &locals);
+
+    let ignored_set: FxHashSet<String> = options
+        .ignored_columns
+        .iter()
+        .map(|s| normalize_cell(s, options.ignore_whitespace, options.ignore_case).into_owned())
+        .collect();
+
+    let mut renamed_flags = Vec::with_capacity(units_follow.len());
+    let mut ignored_flags = Vec::with_capacity(units_follow.len());
+
+    for &unit in &units_follow {
+        let is_renamed = unit.is_matched()
+            && unit
+                .right
+                .and_then(|cb| renamed_b.get(cb).copied())
+                .unwrap_or(false);
+        renamed_flags.push(is_renamed);
+
+        let is_ignored = if ignored_set.is_empty() {
+            false
+        } else {
+            let left_ig = unit
+                .left
+                .and_then(|ca| names_a.as_ref().and_then(|na| na.get(ca)))
+                .is_some_and(|name| ignored_set.contains(name.as_str()));
+            let right_ig = unit
+                .right
+                .and_then(|cb| names_b.as_ref().and_then(|nb| nb.get(cb)))
+                .is_some_and(|name| ignored_set.contains(name.as_str()));
+            left_ig || right_ig
+        };
+        ignored_flags.push(is_ignored);
+    }
+
+    ColumnAlignment {
+        units_follow,
+        moved_flags,
+        renamed_flags,
+        ignored_flags,
+    }
+}
+
+/// Aligns frozen header rows `0..ha_hdr` and `0..hb_hdr` monotonically, anchoring `(key_row_left, key_row_right)`
+/// and matching metadata rows (such as `##type`, `##desc`) by column-0 tag or relative position.
+fn align_frozen_header_rows(
+    hdr: &HeaderDetection,
+    left: &dyn TableView,
+    right: &dyn TableView,
+    options: &CompareOptions,
+) -> Vec<Unit> {
+    let ha_hdr = hdr.frozen_rows_left;
+    let hb_hdr = hdr.frozen_rows_right;
+    if ha_hdr == 0 && hb_hdr == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(ha_hdr.max(hb_hdr));
+
+    if let (Some(kr_a), Some(kr_b)) = (hdr.key_row_left, hdr.key_row_right) {
+        // 1. Pre-key prefix (`0..kr_a` vs `0..kr_b`): align closest to the key row.
+        let pre_common = kr_a.min(kr_b);
+        let extra_a = kr_a.saturating_sub(pre_common);
+        let extra_b = kr_b.saturating_sub(pre_common);
+        for ra in 0..extra_a {
+            out.push(Unit::deleted(ra));
+        }
+        for rb in 0..extra_b {
+            out.push(Unit::inserted(rb));
+        }
+        for i in 0..pre_common {
+            out.push(Unit::matched(extra_a + i, extra_b + i));
+        }
+
+        // 2. Key row itself.
+        out.push(Unit::matched(kr_a, kr_b));
+
+        // 3. Post-key frozen metadata suffix (`(kr_a + 1)..ha_hdr` vs `(kr_b + 1)..hb_hdr`).
+        let suf_a: Vec<usize> = (kr_a.saturating_add(1)..ha_hdr).collect();
+        let suf_b: Vec<usize> = (kr_b.saturating_add(1)..hb_hdr).collect();
+        align_header_suffix(&suf_a, &suf_b, left, right, options, &mut out);
+    } else {
+        let common = ha_hdr.min(hb_hdr);
+        for r in 0..common {
+            out.push(Unit::matched(r, r));
+        }
+        for ra in common..ha_hdr {
+            out.push(Unit::deleted(ra));
+        }
+        for rb in common..hb_hdr {
+            out.push(Unit::inserted(rb));
+        }
+    }
+
+    out
+}
+
+/// Aligns post-key frozen metadata rows using LCS over normalized column-0 tags (e.g. `##type`, `##desc`),
+/// falling back to 1-to-1 positional pairing within unmatched intervals.
+fn align_header_suffix(
+    suf_a: &[usize],
+    suf_b: &[usize],
+    left: &dyn TableView,
+    right: &dyn TableView,
+    options: &CompareOptions,
+    out: &mut Vec<Unit>,
+) {
+    let m = suf_a.len();
+    let n = suf_b.len();
+    if m == 0 && n == 0 {
+        return;
+    }
+    if m == 0 {
+        for &rb in suf_b {
+            out.push(Unit::inserted(rb));
+        }
+        return;
+    }
+    if n == 0 {
+        for &ra in suf_a {
+            out.push(Unit::deleted(ra));
+        }
+        return;
+    }
+
+    // Small DP table for LCS on non-empty column-0 metadata tags (frozen headers are typically <= 10 rows).
+    if m <= 32 && n <= 32 {
+        let cols_w = n + 1;
+        let mut dp = vec![0usize; (m + 1) * cols_w];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                let ra = suf_a.get(i).copied().unwrap_or(0);
+                let rb = suf_b.get(j).copied().unwrap_or(0);
+                let ca0 = left.cell(0, ra).unwrap_or("");
+                let cb0 = right.cell(0, rb).unwrap_or("");
+                let tag_match = !ca0.trim().is_empty() && cells_equal(ca0, cb0, options);
+                let best = if tag_match {
+                    dp.get((i + 1) * cols_w + (j + 1))
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                } else {
+                    let down = dp.get((i + 1) * cols_w + j).copied().unwrap_or(0);
+                    let right_val = dp.get(i * cols_w + (j + 1)).copied().unwrap_or(0);
+                    down.max(right_val)
+                };
+                if let Some(cell) = dp.get_mut(i * cols_w + j) {
+                    *cell = best;
+                }
+            }
+        }
+
+        let mut anchors: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            let ra = suf_a.get(i).copied().unwrap_or(0);
+            let rb = suf_b.get(j).copied().unwrap_or(0);
+            let ca0 = left.cell(0, ra).unwrap_or("");
+            let cb0 = right.cell(0, rb).unwrap_or("");
+            if !ca0.trim().is_empty() && cells_equal(ca0, cb0, options) {
+                anchors.push((i, j));
+                i += 1;
+                j += 1;
+            } else {
+                let down = dp.get((i + 1) * cols_w + j).copied().unwrap_or(0);
+                let right_val = dp.get(i * cols_w + (j + 1)).copied().unwrap_or(0);
+                if down >= right_val {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+
+        let mut prev_i = 0usize;
+        let mut prev_j = 0usize;
+        for (anc_i, anc_j) in anchors.into_iter().chain(std::iter::once((m, n))) {
+            let span_a = anc_i.saturating_sub(prev_i);
+            let span_b = anc_j.saturating_sub(prev_j);
+            let common = span_a.min(span_b);
+            for k in 0..common {
+                if let (Some(&ra), Some(&rb)) = (suf_a.get(prev_i + k), suf_b.get(prev_j + k)) {
+                    out.push(Unit::matched(ra, rb));
+                }
+            }
+            for k in common..span_a {
+                if let Some(&ra) = suf_a.get(prev_i + k) {
+                    out.push(Unit::deleted(ra));
+                }
+            }
+            for k in common..span_b {
+                if let Some(&rb) = suf_b.get(prev_j + k) {
+                    out.push(Unit::inserted(rb));
+                }
+            }
+            if anc_i < m && anc_j < n {
+                if let (Some(&ra), Some(&rb)) = (suf_a.get(anc_i), suf_b.get(anc_j)) {
+                    out.push(Unit::matched(ra, rb));
+                }
+            }
+            prev_i = anc_i.saturating_add(1);
+            prev_j = anc_j.saturating_add(1);
+        }
+    } else {
+        let common = m.min(n);
+        for k in 0..common {
+            if let (Some(&ra), Some(&rb)) = (suf_a.get(k), suf_b.get(k)) {
+                out.push(Unit::matched(ra, rb));
+            }
+        }
+        for &ra in suf_a.get(common..).unwrap_or(&[]) {
+            out.push(Unit::deleted(ra));
+        }
+        for &rb in suf_b.get(common..).unwrap_or(&[]) {
+            out.push(Unit::inserted(rb));
+        }
+    }
+}
+
+fn align_data_rows(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    hdr: &HeaderDetection,
+    col_align: &ColumnAlignment,
+    options: &CompareOptions,
+) -> (Vec<Unit>, Vec<bool>) {
+    let ha = left.height();
+    let hb = right.height();
+    let ha_hdr = hdr.frozen_rows_left.min(ha);
+    let hb_hdr = hdr.frozen_rows_right.min(hb);
+
+    let data_a = ha.saturating_sub(ha_hdr);
+    let data_b = hb.saturating_sub(hb_hdr);
+
+    if data_a == 0 && data_b == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if data_a == 0 {
+        let units: Vec<Unit> = (hb_hdr..hb).map(Unit::inserted).collect();
+        let flags = vec![false; units.len()];
+        return (units, flags);
+    }
+    if data_b == 0 {
+        let units: Vec<Unit> = (ha_hdr..ha).map(Unit::deleted).collect();
+        let flags = vec![false; units.len()];
+        return (units, flags);
+    }
+
+    // Collect non-ignored paired columns `(ca, cb)`.
+    let mut common_cols: Vec<(usize, usize)> = Vec::new();
+    for (idx, &unit) in col_align.units_follow.iter().enumerate() {
+        let is_ignored = col_align.ignored_flags.get(idx).copied().unwrap_or(false);
+        if !is_ignored {
+            if let (Some(ca), Some(cb)) = (unit.left, unit.right) {
+                common_cols.push((ca, cb));
+            }
+        }
+    }
+
+    let mut row_a_to_b: Vec<Option<usize>> = vec![None; ha];
+    let mut row_b_to_a: Vec<Option<usize>> = vec![None; hb];
+    let mut pending_a = data_a;
+    let mut pending_b = data_b;
+
+    if !common_cols.is_empty() {
+        let left_dense = left.as_dense_cow();
+        let right_dense = right.as_dense_cow();
+
+        // Stage 2: Multi-subset high-cardinality unique key indexing (or explicit `primary_keys`).
+        if !options.primary_keys.is_empty() {
+            let pk_set: FxHashSet<String> = options
+                .primary_keys
+                .iter()
+                .map(|pk| {
+                    normalize_cell(pk, options.ignore_whitespace, options.ignore_case).into_owned()
+                })
+                .collect();
+
+            let mut pk_cols: Vec<(usize, usize)> = Vec::new();
+            for &(ca, cb) in &common_cols {
+                let match_left = hdr.key_row_left.is_some_and(|kr_a| {
+                    let raw = left.cell(ca, kr_a).unwrap_or("");
+                    let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+                    pk_set.contains(norm.as_ref())
+                });
+                let match_right = hdr.key_row_right.is_some_and(|kr_b| {
+                    let raw = right.cell(cb, kr_b).unwrap_or("");
+                    let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+                    pk_set.contains(norm.as_ref())
+                });
+                if match_left || match_right {
+                    pk_cols.push((ca, cb));
+                }
+            }
+
+            if !pk_cols.is_empty() {
+                let pk_interned = InternedPair::new_without_row_hashes(
+                    left, right, &pk_cols, ha_hdr, hb_hdr, options,
+                );
+                let pk_subset: Vec<usize> = (0..pk_cols.len()).collect();
+                let mut index = IndexPair::with_capacity(data_a.max(data_b));
+                index.populate(&pk_interned, &pk_subset, ha_hdr, ha, hb_hdr, hb);
+                link_unique_matches_from_index(
+                    &pk_interned,
+                    &index,
+                    &pk_subset,
+                    ha_hdr,
+                    ha,
+                    hb_hdr,
+                    hb,
+                    &mut row_a_to_b,
+                    &mut row_b_to_a,
+                    &mut pending_a,
+                    &mut pending_b,
+                );
+            }
+        } else {
+            let cardinalities = compute_column_cardinalities(
+                left,
+                right,
+                left_dense.as_ref(),
+                right_dense.as_ref(),
+                &common_cols,
+                ha_hdr,
+                hb_hdr,
+                options,
+            );
+            let mut ranked_cols: Vec<usize> = (0..common_cols.len()).collect();
+            ranked_cols.sort_by(|&a, &b| {
+                let cb_card = cardinalities.get(b).copied().unwrap_or(0);
+                let ca_card = cardinalities.get(a).copied().unwrap_or(0);
+                cb_card.cmp(&ca_card).then_with(|| a.cmp(&b))
+            });
+            let n = 5usize.min(ranked_cols.len());
+            let top_common_cols: Vec<(usize, usize)> = ranked_cols[..n]
+                .iter()
+                .filter_map(|&idx| common_cols.get(idx).copied())
+                .collect();
+
+            let top_len = top_common_cols.len();
+            let top = 1usize << top_len;
+
+            // Lazily intern each of the Top-5 columns only when a mask actually needs it.
+            let mut col_interned: Vec<Option<InternedPair>> = vec![None; top_len];
+            let mut full_top_interned: Option<InternedPair> = None;
+
+            let mut index = IndexPair::with_capacity(data_a.max(data_b));
+            let mut subset: Vec<usize> = Vec::with_capacity(top_len);
+            let mut accepted_index_count = 0usize;
+            let mut pending_b_hashes: FxHashSet<u64> = FxHashSet::default();
+            let mut candidates_a: Vec<(u64, usize)> = Vec::new();
+
+            for mask in 1..top {
+                if pending_a == 0 || pending_b == 0 {
+                    break;
+                }
+                subset.clear();
+                for bit in 0..top_len {
+                    if (mask & (1usize << bit)) != 0 {
+                        subset.push(bit);
+                    }
+                }
+
+                // Fast O(pending_a + pending_b) pre-filter before interning extra columns or populating 40k-row index.
+                if accepted_index_count > 0
+                    && pending_a.saturating_mul(16) < data_a
+                    && pending_b.saturating_mul(16) < data_b
+                    && !has_pending_raw_hash_overlap(
+                        left,
+                        right,
+                        left_dense.as_ref(),
+                        right_dense.as_ref(),
+                        &top_common_cols,
+                        &subset,
+                        ha_hdr,
+                        ha,
+                        hb_hdr,
+                        hb,
+                        &row_a_to_b,
+                        &row_b_to_a,
+                        options,
+                        &mut pending_b_hashes,
+                        &mut candidates_a,
+                    )
+                {
+                    continue;
+                }
+
+                if let &[single_bit] = subset.as_slice() {
+                    if col_interned
+                        .get(single_bit)
+                        .and_then(Option::as_ref)
+                        .is_none()
+                    {
+                        if let Some(&col_pair) = top_common_cols.get(single_bit) {
+                            let single_pair = InternedPair::new_without_row_hashes(
+                                left,
+                                right,
+                                &[col_pair],
+                                ha_hdr,
+                                hb_hdr,
+                                options,
+                            );
+                            if let Some(slot) = col_interned.get_mut(single_bit) {
+                                *slot = Some(single_pair);
+                            }
+                        }
+                    }
+                    if let Some(Some(single_interned)) = col_interned.get(single_bit) {
+                        let zero_sub = [0usize];
+                        index.populate(single_interned, &zero_sub, ha_hdr, ha, hb_hdr, hb);
+                        let ratio = index.quality_ratio(ha, hb);
+                        if ratio >= 0.1_f64 && (accepted_index_count > 0 || mask < top - 1) {
+                            continue;
+                        }
+                        accepted_index_count += 1;
+                        link_unique_matches_from_index(
+                            single_interned,
+                            &index,
+                            &zero_sub,
+                            ha_hdr,
+                            ha,
+                            hb_hdr,
+                            hb,
+                            &mut row_a_to_b,
+                            &mut row_b_to_a,
+                            &mut pending_a,
+                            &mut pending_b,
+                        );
+                    }
+                } else {
+                    let top_interned = full_top_interned.get_or_insert_with(|| {
+                        InternedPair::new_without_row_hashes(
+                            left,
+                            right,
+                            &top_common_cols,
+                            ha_hdr,
+                            hb_hdr,
+                            options,
+                        )
+                    });
+                    index.populate(top_interned, &subset, ha_hdr, ha, hb_hdr, hb);
+                    let ratio = index.quality_ratio(ha, hb);
+                    if ratio >= 0.1_f64 && (accepted_index_count > 0 || mask < top - 1) {
+                        continue;
+                    }
+                    accepted_index_count += 1;
+
+                    link_unique_matches_from_index(
+                        top_interned,
+                        &index,
+                        &subset,
+                        ha_hdr,
+                        ha,
+                        hb_hdr,
+                        hb,
+                        &mut row_a_to_b,
+                        &mut row_b_to_a,
+                        &mut pending_a,
+                        &mut pending_b,
+                    );
+                }
+            }
+        }
+
+        // Stage 3: 4-pass forward/backward neighbor propagation.
+        if pending_a > 0 && pending_b > 0 {
+            let exact_identity_cols = !options.ignore_whitespace
+                && !options.ignore_case
+                && options.ignore_epsilon.is_none()
+                && left.width() == right.width()
+                && common_cols.len() == left.width()
+                && common_cols
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(ca, cb))| ca == i && cb == i);
+
+            let check_rows_eq = |ra: usize, rb: usize| -> bool {
+                rows_equal_direct(
+                    left,
+                    right,
+                    left_dense.as_ref(),
+                    right_dense.as_ref(),
+                    &common_cols,
+                    exact_identity_cols,
+                    ra,
+                    rb,
+                    options,
+                )
+            };
+
+            // Pass 1: A forward
+            let mut expected_rb: Option<usize> = Some(hb_hdr);
+            for ra in ha_hdr..ha {
+                if let Some(rb2) = row_a_to_b.get(ra).copied().flatten() {
+                    expected_rb = rb2.checked_add(1);
+                } else if let Some(rb) = expected_rb {
+                    if rb >= hb_hdr
+                        && rb < hb
+                        && row_b_to_a.get(rb).copied().flatten().is_none()
+                        && check_rows_eq(ra, rb)
+                    {
+                        if let (Some(sa), Some(sb)) =
+                            (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                        {
+                            *sa = Some(rb);
+                            *sb = Some(ra);
+                            pending_a = pending_a.saturating_sub(1);
+                            pending_b = pending_b.saturating_sub(1);
+                        }
+                        expected_rb = rb.checked_add(1);
+                    } else {
+                        expected_rb = None;
+                    }
+                }
+            }
+
+            // Pass 2: A backward
+            if pending_a > 0 && pending_b > 0 {
+                let mut expected_rb: Option<usize> =
+                    if hb > hb_hdr { hb.checked_sub(1) } else { None };
+                for ra in (ha_hdr..ha).rev() {
+                    if let Some(rb2) = row_a_to_b.get(ra).copied().flatten() {
+                        expected_rb = if rb2 > hb_hdr {
+                            rb2.checked_sub(1)
+                        } else {
+                            None
+                        };
+                    } else if let Some(rb) = expected_rb {
+                        if rb >= hb_hdr
+                            && rb < hb
+                            && row_b_to_a.get(rb).copied().flatten().is_none()
+                            && check_rows_eq(ra, rb)
+                        {
+                            if let (Some(sa), Some(sb)) =
+                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                            {
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                pending_a = pending_a.saturating_sub(1);
+                                pending_b = pending_b.saturating_sub(1);
+                            }
+                            expected_rb = if rb > hb_hdr { rb.checked_sub(1) } else { None };
+                        } else {
+                            expected_rb = None;
+                        }
+                    }
+                }
+            }
+
+            // Pass 3: B forward
+            if pending_a > 0 && pending_b > 0 {
+                let mut expected_ra: Option<usize> = Some(ha_hdr);
+                for rb in hb_hdr..hb {
+                    if let Some(ra2) = row_b_to_a.get(rb).copied().flatten() {
+                        expected_ra = ra2.checked_add(1);
+                    } else if let Some(ra) = expected_ra {
+                        if ra >= ha_hdr
+                            && ra < ha
+                            && row_a_to_b.get(ra).copied().flatten().is_none()
+                            && check_rows_eq(ra, rb)
+                        {
+                            if let (Some(sa), Some(sb)) =
+                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                            {
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                pending_a = pending_a.saturating_sub(1);
+                                pending_b = pending_b.saturating_sub(1);
+                            }
+                            expected_ra = ra.checked_add(1);
+                        } else {
+                            expected_ra = None;
+                        }
+                    }
+                }
+            }
+
+            // Pass 4: B backward
+            if pending_a > 0 && pending_b > 0 {
+                let mut expected_ra: Option<usize> =
+                    if ha > ha_hdr { ha.checked_sub(1) } else { None };
+                for rb in (hb_hdr..hb).rev() {
+                    if let Some(ra2) = row_b_to_a.get(rb).copied().flatten() {
+                        expected_ra = if ra2 > ha_hdr {
+                            ra2.checked_sub(1)
+                        } else {
+                            None
+                        };
+                    } else if let Some(ra) = expected_ra {
+                        if ra >= ha_hdr
+                            && ra < ha
+                            && row_a_to_b.get(ra).copied().flatten().is_none()
+                            && check_rows_eq(ra, rb)
+                        {
+                            if let (Some(sa), Some(sb)) =
+                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                            {
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                pending_a = pending_a.saturating_sub(1);
+                                pending_b = pending_b.saturating_sub(1);
+                            }
+                            expected_ra = if ra > ha_hdr { ra.checked_sub(1) } else { None };
+                        } else {
+                            expected_ra = None;
+                        }
+                    }
+                }
+            }
+
+            // Unordered mode fallback (`!options.ordered`): pair remaining identical rows in ascending order.
+            if !options.ordered && pending_a > 0 && pending_b > 0 {
+                let mut buckets_b: FxHashMap<u64, VecDeque<usize>> = FxHashMap::default();
+                for rb in hb_hdr..hb {
+                    if row_b_to_a.get(rb).copied().flatten().is_none() {
+                        let h = hash_row_direct(
+                            right,
+                            right_dense.as_ref(),
+                            &common_cols,
+                            rb,
+                            true,
+                            options,
+                        );
+                        buckets_b.entry(h).or_default().push_back(rb);
+                    }
+                }
+
+                for ra in ha_hdr..ha {
+                    if pending_a == 0 || pending_b == 0 {
+                        break;
+                    }
+                    if row_a_to_b.get(ra).copied().flatten().is_some() {
+                        continue;
+                    }
+                    let h = hash_row_direct(
+                        left,
+                        left_dense.as_ref(),
+                        &common_cols,
+                        ra,
+                        false,
+                        options,
+                    );
+                    if let Some(bucket) = buckets_b.get_mut(&h) {
+                        let found_pos = bucket.iter().position(|&rb| {
+                            row_b_to_a.get(rb).copied().flatten().is_none() && check_rows_eq(ra, rb)
+                        });
+                        if let Some(pos) = found_pos {
+                            if let Some(rb) = bucket.remove(pos) {
+                                if let (Some(sa), Some(sb)) =
+                                    (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                                {
+                                    *sa = Some(rb);
+                                    *sb = Some(ra);
+                                    pending_a = pending_a.saturating_sub(1);
+                                    pending_b = pending_b.saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // If numeric epsilon tolerance is active, check remaining rows whose exact string hashes differed.
+                if options.ignore_epsilon.is_some()
+                    && pending_a > 0
+                    && pending_b > 0
+                    && pending_a.saturating_mul(pending_b) <= 1_000_000
+                {
+                    for ra in ha_hdr..ha {
+                        if pending_a == 0 || pending_b == 0 {
+                            break;
+                        }
+                        if row_a_to_b.get(ra).copied().flatten().is_some() {
+                            continue;
+                        }
+                        for rb in hb_hdr..hb {
+                            if row_b_to_a.get(rb).copied().flatten().is_none()
+                                && check_rows_eq(ra, rb)
+                            {
+                                if let (Some(sa), Some(sb)) =
+                                    (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                                {
+                                    *sa = Some(rb);
+                                    *sb = Some(ra);
+                                    pending_a = pending_a.saturating_sub(1);
+                                    pending_b = pending_b.saturating_sub(1);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 4: Mover + Stationary-Barrier on data rows.
+    let mut matched_data_pairs: Vec<(usize, usize)> = Vec::with_capacity(data_b);
+    for rb in hb_hdr..hb {
+        if let Some(ra) = row_b_to_a.get(rb).copied().flatten() {
+            matched_data_pairs.push((ra, rb));
+        }
+    }
+
+    let matched_moved = if options.ordered {
+        detect_moved_pairs(&matched_data_pairs)
+    } else {
+        vec![false; matched_data_pairs.len()]
+    };
+
+    let mut remotes: Vec<(Unit, bool)> = Vec::with_capacity(data_b);
+    let mut matched_idx = 0usize;
+    for rb in hb_hdr..hb {
+        if let Some(ra) = row_b_to_a.get(rb).copied().flatten() {
+            let is_moved = matched_moved.get(matched_idx).copied().unwrap_or(false);
+            matched_idx += 1;
+            remotes.push((Unit::matched(ra, rb), is_moved));
+        } else {
+            remotes.push((Unit::inserted(rb), false));
+        }
+    }
+
+    let mut locals: Vec<Unit> = Vec::with_capacity(pending_a);
+    for ra in ha_hdr..ha {
+        if row_a_to_b.get(ra).copied().flatten().is_none() {
+            locals.push(Unit::deleted(ra));
+        }
+    }
+
+    stationary_barrier_merge(&remotes, &locals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_unique_matches_from_index(
+    interned: &InternedPair,
+    index: &IndexPair,
+    subset: &[usize],
+    ha_hdr: usize,
+    ha: usize,
+    hb_hdr: usize,
+    hb: usize,
+    row_a_to_b: &mut [Option<usize>],
+    row_b_to_a: &mut [Option<usize>],
+    pending_a: &mut usize,
+    pending_b: &mut usize,
+) {
+    for ra in ha_hdr..ha {
+        if row_a_to_b.get(ra).copied().flatten().is_some() {
+            continue;
+        }
+        let key = IndexPair::extract_key_left(interned, subset, ra);
+        if !IndexPair::is_key_non_empty(&key) {
+            continue;
+        }
+        if let Some(spot) = index.query(&key) {
+            if spot.count_a == 1 && spot.count_b == 1 {
+                let rb = spot.first_b as usize;
+                if rb >= hb_hdr && rb < hb && row_b_to_a.get(rb).copied().flatten().is_none() {
+                    if let (Some(slot_a), Some(slot_b)) =
+                        (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                    {
+                        *slot_a = Some(rb);
+                        *slot_b = Some(ra);
+                        *pending_a = pending_a.saturating_sub(1);
+                        *pending_b = pending_b.saturating_sub(1);
+                        if *pending_a == 0 || *pending_b == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = FxHasher::default();
+        h.write(bytes);
+        self.0 = h.finish();
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        // Mix high bits into low bits for SwissTable H1/H2 split
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ i;
+    }
+}
+
+type PrehashedU64Set =
+    std::collections::HashSet<u64, std::hash::BuildHasherDefault<IdentityU64Hasher>>;
+
+#[inline]
+fn fast_hash_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    s.hash(&mut h);
+    h.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_column_cardinalities(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    ha_hdr: usize,
+    hb_hdr: usize,
+    options: &CompareOptions,
+) -> Vec<usize> {
+    const CHUNK: usize = 16;
+    const MAX_CARD_SAMPLES: usize = 256;
+    let ha = left.height();
+    let hb = right.height();
+    let left_start = ha_hdr.min(ha);
+    let right_start = hb_hdr.min(hb);
+    let step_left = (ha.saturating_sub(left_start) / MAX_CARD_SAMPLES).max(1);
+    let step_right = (hb.saturating_sub(right_start) / MAX_CARD_SAMPLES).max(1);
+    let mut out = vec![0usize; common_cols.len()];
+
+    let trim_ws = options.ignore_whitespace;
+    let ignore_case = options.ignore_case;
+    let mut sets: Vec<PrehashedU64Set> = (0..CHUNK).map(|_| PrehashedU64Set::default()).collect();
+    let mut last_hash: [u64; CHUNK] = [0; CHUNK];
+    let mut has_last: [bool; CHUNK] = [false; CHUNK];
+
+    for (chunk_idx, col_chunk) in common_cols.chunks(CHUNK).enumerate() {
+        let base = chunk_idx * CHUNK;
+
+        for set in sets.iter_mut().take(col_chunk.len()) {
+            if set.capacity() > 4096 {
+                *set = PrehashedU64Set::default();
+            } else {
+                set.clear();
+            }
+        }
+        has_last.fill(false);
+
+        for ra in (left_start..ha).step_by(step_left) {
+            for (k, &(ca, _)) in col_chunk.iter().enumerate() {
+                let raw = match left_dense {
+                    Some(d) => d.cell(ca, ra).unwrap_or(""),
+                    None => left.cell(ca, ra).unwrap_or(""),
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let h = if !ignore_case {
+                    let s = if trim_ws { raw.trim() } else { raw };
+                    if s.is_empty() {
+                        continue;
+                    }
+                    fast_hash_str(s)
+                } else {
+                    let norm = normalize_cell(raw, trim_ws, true);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    fast_hash_str(&norm)
+                };
+                if has_last[k] && last_hash[k] == h {
+                    continue;
+                }
+                last_hash[k] = h;
+                has_last[k] = true;
+                if let Some(set) = sets.get_mut(k) {
+                    set.insert(h);
+                }
+            }
+        }
+
+        for (k, set) in sets.iter_mut().enumerate().take(col_chunk.len()) {
+            if let Some(slot) = out.get_mut(base + k) {
+                *slot += set.len();
+            }
+            if set.capacity() > 4096 {
+                *set = PrehashedU64Set::default();
+            } else {
+                set.clear();
+            }
+        }
+        has_last.fill(false);
+
+        for rb in (right_start..hb).step_by(step_right) {
+            for (k, &(_, cb)) in col_chunk.iter().enumerate() {
+                let raw = match right_dense {
+                    Some(d) => d.cell(cb, rb).unwrap_or(""),
+                    None => right.cell(cb, rb).unwrap_or(""),
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let h = if !ignore_case {
+                    let s = if trim_ws { raw.trim() } else { raw };
+                    if s.is_empty() {
+                        continue;
+                    }
+                    fast_hash_str(s)
+                } else {
+                    let norm = normalize_cell(raw, trim_ws, true);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    fast_hash_str(&norm)
+                };
+                if has_last[k] && last_hash[k] == h {
+                    continue;
+                }
+                last_hash[k] = h;
+                has_last[k] = true;
+                if let Some(set) = sets.get_mut(k) {
+                    set.insert(h);
+                }
+            }
+        }
+
+        for (k, set) in sets.iter().enumerate().take(col_chunk.len()) {
+            if let Some(slot) = out.get_mut(base + k) {
+                *slot += set.len();
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn has_pending_raw_hash_overlap(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    top_common_cols: &[(usize, usize)],
+    subset: &[usize],
+    ha_hdr: usize,
+    ha: usize,
+    hb_hdr: usize,
+    hb: usize,
+    row_a_to_b: &[Option<usize>],
+    row_b_to_a: &[Option<usize>],
+    options: &CompareOptions,
+    pending_b_hashes: &mut FxHashSet<u64>,
+    candidates_a: &mut Vec<(u64, usize)>,
+) -> bool {
+    pending_b_hashes.clear();
+    for (rb, paired) in row_b_to_a.iter().enumerate().take(hb).skip(hb_hdr) {
+        if paired.is_some() {
+            continue;
+        }
+        if let Some(h) = hash_subset_if_non_empty(
+            right,
+            right_dense,
+            top_common_cols,
+            subset,
+            rb,
+            true,
+            options,
+        ) {
+            pending_b_hashes.insert(h);
+        }
+    }
+    if pending_b_hashes.is_empty() {
+        return false;
+    }
+
+    candidates_a.clear();
+    for (ra, paired) in row_a_to_b.iter().enumerate().take(ha).skip(ha_hdr) {
+        if paired.is_some() {
+            continue;
+        }
+        if let Some(h) = hash_subset_if_non_empty(
+            left,
+            left_dense,
+            top_common_cols,
+            subset,
+            ra,
+            false,
+            options,
+        ) {
+            if pending_b_hashes.contains(&h) {
+                candidates_a.push((h, ra));
+            }
+        }
+    }
+    if candidates_a.is_empty() {
+        return false;
+    }
+
+    // Verify that at least one overlapping pending row in `left` is not already duplicated within
+    // a short prefix of `left` (any key with `spot_a >= 2` cannot form a unique `1:1` match).
+    if candidates_a.len() <= 64 {
+        let probe_end = ha_hdr.saturating_add(1024).min(ha);
+        for r in ha_hdr..probe_end {
+            let Some(h_r) = hash_subset_if_non_empty(
+                left,
+                left_dense,
+                top_common_cols,
+                subset,
+                r,
+                false,
+                options,
+            ) else {
+                continue;
+            };
+            candidates_a.retain(|&(cand_h, cand_ra)| {
+                if cand_ra == r || cand_h != h_r {
+                    return true;
+                }
+                !subset_cells_equal_left(
+                    left,
+                    left_dense,
+                    top_common_cols,
+                    subset,
+                    cand_ra,
+                    r,
+                    options,
+                )
+            });
+            if candidates_a.is_empty() {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn subset_cells_equal_left(
+    left: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    top_common_cols: &[(usize, usize)],
+    subset: &[usize],
+    ra_a: usize,
+    ra_b: usize,
+    options: &CompareOptions,
+) -> bool {
+    for &bit in subset {
+        let Some(&(ca, _)) = top_common_cols.get(bit) else {
+            return false;
+        };
+        let raw_a = match left_dense {
+            Some(d) => d.cell(ca, ra_a).unwrap_or(""),
+            None => left.cell(ca, ra_a).unwrap_or(""),
+        };
+        let raw_b = match left_dense {
+            Some(d) => d.cell(ca, ra_b).unwrap_or(""),
+            None => left.cell(ca, ra_b).unwrap_or(""),
+        };
+        let norm_a = normalize_cell(raw_a, options.ignore_whitespace, options.ignore_case);
+        let norm_b = normalize_cell(raw_b, options.ignore_whitespace, options.ignore_case);
+        if norm_a != norm_b {
+            return false;
+        }
+    }
+    true
+}
+
+fn hash_subset_if_non_empty(
+    table: &dyn TableView,
+    dense: Option<&DenseTable>,
+    top_common_cols: &[(usize, usize)],
+    subset: &[usize],
+    row: usize,
+    is_right: bool,
+    options: &CompareOptions,
+) -> Option<u64> {
+    let mut hasher = FxHasher::default();
+    let mut any_non_empty = false;
+    for &bit in subset {
+        let &(ca, cb) = top_common_cols.get(bit)?;
+        let col = if is_right { cb } else { ca };
+        let raw = match dense {
+            Some(d) => d.cell(col, row).unwrap_or(""),
+            None => table.cell(col, row).unwrap_or(""),
+        };
+        let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+        if !norm.is_empty() {
+            any_non_empty = true;
+        }
+        norm.as_ref().hash(&mut hasher);
+    }
+    any_non_empty.then(|| hasher.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rows_equal_direct(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    exact_identity_cols: bool,
+    ra: usize,
+    rb: usize,
+    options: &CompareOptions,
+) -> bool {
+    let exact_mode =
+        !options.ignore_whitespace && !options.ignore_case && options.ignore_epsilon.is_none();
+
+    match (left_dense, right_dense) {
+        (Some(da), Some(db)) => {
+            if exact_identity_cols {
+                return da.row_equals_exact(ra, db, rb);
+            }
+            if exact_mode {
+                for &(ca, cb) in common_cols {
+                    if da.cell(ca, ra) != db.cell(cb, rb) {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                for &(ca, cb) in common_cols {
+                    let va = da.cell(ca, ra).unwrap_or("");
+                    let vb = db.cell(cb, rb).unwrap_or("");
+                    if !cells_equal(va, vb, options) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+        _ => {
+            for &(ca, cb) in common_cols {
+                let va = left.cell(ca, ra).unwrap_or("");
+                let vb = right.cell(cb, rb).unwrap_or("");
+                if exact_mode {
+                    if va != vb {
+                        return false;
+                    }
+                } else if !cells_equal(va, vb, options) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn hash_row_direct(
+    table: &dyn TableView,
+    dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    row: usize,
+    is_right: bool,
+    options: &CompareOptions,
+) -> u64 {
+    let mut hasher = FxHasher::default();
+    for &(ca, cb) in common_cols {
+        let col = if is_right { cb } else { ca };
+        let raw = match dense {
+            Some(d) => d.cell(col, row).unwrap_or(""),
+            None => table.cell(col, row).unwrap_or(""),
+        };
+        let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+        norm.as_ref().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestTable {
+        cols: usize,
+        rows: Vec<Vec<String>>,
+    }
+
+    impl TestTable {
+        fn new(data: &[&[&str]]) -> Self {
+            let cols = data.iter().map(|r| r.len()).max().unwrap_or(0);
+            let rows = data
+                .iter()
+                .map(|r| {
+                    let mut row: Vec<String> = r.iter().map(|&s| s.to_string()).collect();
+                    row.resize(cols, String::new());
+                    row
+                })
+                .collect();
+            Self { cols, rows }
+        }
+
+        fn from_owned(rows: Vec<Vec<String>>) -> Self {
+            let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+            Self { cols, rows }
+        }
+    }
+
+    impl TableView for TestTable {
+        fn width(&self) -> usize {
+            self.cols
+        }
+
+        fn height(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn cell(&self, col: usize, row: usize) -> Option<&str> {
+            self.rows
+                .get(row)
+                .and_then(|r| r.get(col))
+                .map(String::as_str)
+        }
+    }
+
+    #[test]
+    fn test_stage0_empty_and_single_blank_tables() {
+        let empty = TestTable::new(&[]);
+        let blank_1x1 = TestTable::new(&[&["   "]]);
+        let non_empty = TestTable::new(&[&["id", "name"], &["1", "Alice"]]);
+        let opts = CompareOptions::default();
+
+        // Both empty / blank -> 0 rows, 0 cols, no panic
+        let res_both = align_tables(&empty, &blank_1x1, &opts);
+        assert!(res_both.col_units_follow.is_empty());
+        assert!(res_both.row_units_follow.is_empty());
+
+        // Left empty -> all inserted
+        let res_ins = align_tables(&blank_1x1, &non_empty, &opts);
+        assert_eq!(
+            res_ins.col_units_follow,
+            vec![Unit::inserted(0), Unit::inserted(1)]
+        );
+        assert_eq!(
+            res_ins.row_units_follow,
+            vec![Unit::inserted(0), Unit::inserted(1)]
+        );
+
+        // Right empty -> all deleted
+        let res_del = align_tables(&non_empty, &empty, &opts);
+        assert_eq!(
+            res_del.col_units_follow,
+            vec![Unit::deleted(0), Unit::deleted(1)]
+        );
+        assert_eq!(
+            res_del.row_units_follow,
+            vec![Unit::deleted(0), Unit::deleted(1)]
+        );
+    }
+
+    #[test]
+    fn test_stationary_barrier_and_split_strategy_row100_to_row2_with_del50() {
+        let mut left_rows = vec![vec!["id".to_string(), "val".to_string()]];
+        for i in 1..=100 {
+            left_rows.push(vec![format!("R{i}"), format!("v{i}")]);
+        }
+
+        // Right table: row 100 moved up to index 2, and row 50 deleted!
+        let mut right_rows = vec![
+            vec!["id".to_string(), "val".to_string()],
+            vec!["R1".to_string(), "v1".to_string()],
+            vec!["R100".to_string(), "v100_edited".to_string()],
+        ];
+        for i in 2..=99 {
+            if i != 50 {
+                right_rows.push(vec![format!("R{i}"), format!("v{i}")]);
+            }
+        }
+
+        let left = TestTable::from_owned(left_rows);
+        let right = TestTable::from_owned(right_rows);
+        let opts = CompareOptions::default();
+
+        let res = align_tables(&left, &right, &opts);
+
+        // FollowTarget: unified row 2 is moved (100, 2), and deleted row 50 stays at unified row 51
+        assert_eq!(res.row_units_follow[2], Unit::matched(100, 2));
+        assert!(res.row_moved_flags[2]);
+        assert_eq!(res.row_units_follow[51], Unit::deleted(50));
+        assert!(!res.row_moved_flags[51]);
+
+        // SplitDeleteInsert: both left and right indices are strictly monotonic!
+        let (split_units, split_moved) = units_for_strategy(
+            &res.row_units_follow,
+            &res.row_moved_flags,
+            MoveDisplayStrategy::SplitDeleteInsert,
+        );
+        assert!(split_moved.iter().all(|&m| !m));
+        assert_eq!(split_units[2], Unit::inserted(2));
+        assert_eq!(split_units[51], Unit::deleted(50));
+        assert_eq!(split_units[101], Unit::deleted(100));
+
+        let left_seq: Vec<usize> = split_units.iter().filter_map(|u| u.left).collect();
+        let right_seq: Vec<usize> = split_units.iter().filter_map(|u| u.right).collect();
+        assert!(left_seq.windows(2).all(|w| w[0] < w[1]));
+        assert!(right_seq.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn test_duplicate_headers_and_empty_headers_and_rename() {
+        let left = TestTable::new(&[
+            &["id", "tag", "tag", "", "", "old_score"],
+            &["1", "a", "b", "x1", "y1", "100"],
+            &["2", "c", "d", "x2", "y2", "200"],
+            &["3", "e", "f", "x3", "y3", "300"],
+        ]);
+        let right = TestTable::new(&[
+            &["id", "tag", "tag", "", "", "new_score"],
+            &["1", "a", "b", "x1", "y1", "100"],
+            &["2", "c", "d", "x2", "y2", "200"],
+            &["3", "e", "f", "x3", "y3", "999"],
+        ]);
+
+        let res = align_tables(&left, &right, &CompareOptions::default());
+        assert_eq!(res.key_row_left, Some(0));
+        assert_eq!(res.key_row_right, Some(0));
+        for (c, &col_unit) in res.col_units_follow.iter().enumerate().take(6) {
+            assert_eq!(col_unit, Unit::matched(c, c));
+        }
+        assert_eq!(
+            res.col_renamed_flags,
+            vec![false, false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn test_luban_multirow_meta_headers() {
+        let left = TestTable::new(&[
+            &["##var", "id", "name", "atk"],
+            &["##type", "int", "string", "int"],
+            &["##desc", "ID", "Name", "Attack"],
+            &["", "1001", "Sword", "50"],
+            &["", "1002", "Bow", "40"],
+        ]);
+        let right = TestTable::new(&[
+            &["##var", "id", "title", "atk"],
+            &["##type", "int", "string", "int"],
+            &["##group", "c,s", "c", "c,s"],
+            &["##desc", "ID", "Title", "Attack"],
+            &["", "1002", "Bow", "40"],
+            &["", "1001", "Sword", "55"],
+        ]);
+
+        let res = align_tables(&left, &right, &CompareOptions::default());
+        assert_eq!(res.key_row_left, Some(0));
+        assert_eq!(res.key_row_right, Some(0));
+        assert_eq!(res.frozen_rows_left, 3);
+        assert_eq!(res.frozen_rows_right, 4);
+
+        // Frozen header rows stay frozen at the top (`##group` inserted at right row 2)
+        assert_eq!(
+            &res.row_units_follow[..4],
+            &[
+                Unit::matched(0, 0),
+                Unit::matched(1, 1),
+                Unit::inserted(2),
+                Unit::matched(2, 3),
+            ]
+        );
+        assert!(res.row_is_header[..4].iter().all(|&h| h));
+        assert!(!res.row_is_header[4]);
+    }
+
+    #[test]
+    fn test_modified_primary_id_matched_by_remaining_subset_columns() {
+        let left = TestTable::new(&[
+            &["id", "email", "department", "role"],
+            &["101", "alice@corp.io", "platform", "staff"],
+            &["102", "bob@corp.io", "storage", "senior"],
+            &["103", "carol@corp.io", "security", "principal"],
+        ]);
+        // Row 2 had its `id` edited from 102 -> 999, while email+department+role uniquely identify Bob!
+        let right = TestTable::new(&[
+            &["id", "email", "department", "role"],
+            &["101", "alice@corp.io", "platform", "staff"],
+            &["999", "bob@corp.io", "storage", "senior"],
+            &["103", "carol@corp.io", "security", "principal"],
+        ]);
+
+        let res = align_tables(&left, &right, &CompareOptions::default());
+        assert_eq!(
+            res.row_units_follow,
+            vec![
+                Unit::matched(0, 0),
+                Unit::matched(1, 1),
+                Unit::matched(2, 2),
+                Unit::matched(3, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_neighbor_propagation_with_duplicate_and_blank_rows() {
+        let left = TestTable::new(&[
+            &["k", "v"],
+            &["anchor_top", "1"],
+            &["dup", "x"],
+            &["dup", "x"],
+            &["", ""],
+            &["anchor_bot", "2"],
+        ]);
+        let right = TestTable::new(&[
+            &["k", "v"],
+            &["anchor_top", "1"],
+            &["dup", "x"],
+            &["dup", "x"],
+            &["", ""],
+            &["inserted", "9"],
+            &["anchor_bot", "2"],
+        ]);
+
+        let res = align_tables(&left, &right, &CompareOptions::default());
+        assert_eq!(
+            res.row_units_follow,
+            vec![
+                Unit::matched(0, 0),
+                Unit::matched(1, 1),
+                Unit::matched(2, 2),
+                Unit::matched(3, 3),
+                Unit::matched(4, 4),
+                Unit::inserted(5),
+                Unit::matched(5, 6),
+            ]
+        );
+    }
+}

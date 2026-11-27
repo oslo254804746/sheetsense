@@ -1,0 +1,18 @@
+[package]
+name = "sheetsense-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Highlighter, HTML, CJK-aligned ANSI, Markdown, and JSON renderers for SheetSense"
+
+[dependencies]
+sheetsense-core.workspace = true
+sheetsense-io.workspace = true
+thiserror.workspace = true
+unicode-width.workspace = true
+similar.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

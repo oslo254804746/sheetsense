@@ -1,0 +1,8 @@
+id,service,owner,port
+s1,gateway,team-edge,8080
+s2,auth,team-sec,8081
+s3,users,team-sec,8082
+s4,billing,team-fin,8083
+s5,search,team-data,8084
+s6,orders,team-shop,8085
+s7,analytics,team-bi,8086
