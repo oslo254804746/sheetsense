@@ -2,6 +2,7 @@
 name = "sheetsense-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Zero-IO pure Rust tabular diff and alignment core engine for SheetSense"

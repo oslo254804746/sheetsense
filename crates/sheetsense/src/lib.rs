@@ -1,6 +1,27 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 //! `sheetsense`: High-level pure-Rust SDK for intelligent CSV, TSV, and multi-sheet Excel
 //! structural diffing, side-by-side grid projection, and human-friendly visualization.
+//!
+//! # Quick Start
+//! ```rust
+//! use sheetsense::{HeaderMode, MoveDisplayStrategy, SheetSense};
+//!
+//! let old_csv = b"id,name,atk\n1,Iron Sword,50\n2,Wooden Shield,20\n";
+//! let new_csv = b"id,name,atk\n2,Wooden Shield,25\n1,Iron Sword,50\n";
+//!
+//! let report = SheetSense::builder()
+//!     .header_mode(HeaderMode::Auto {
+//!         meta_prefix: Some("##".into()),
+//!     })
+//!     .move_strategy(MoveDisplayStrategy::FollowTarget)
+//!     .diff_csv_bytes(old_csv, new_csv)?;
+//!
+//! assert!(report.has_changes());
+//! assert_eq!(report.summary().modified_rows, 1);
+//! assert_eq!(report.summary().moved_rows, 1);
+//! let _csv_patch = report.render_highlighter_csv()?;
+//! # Ok::<(), sheetsense::SheetSenseError>(())
+//! ```
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -8,30 +29,39 @@ use std::sync::OnceLock;
 pub mod workbook;
 
 pub use sheetsense_core::{
-    align_tables, compare_tables, AlignmentResult, CellDiff, ColumnDiff, ColumnStatus,
-    CompareOptions, CompareOutput, DenseTable, DiffOp, DiffSummary, HeaderMode,
-    MoveDisplayStrategy, MoveRecord, RowDiff, RowKind, SideBySideGrid, StructuredDiff, TableView,
-    Unit,
+    align_tables, compare_tables, validate_options_for_tables, AlignmentResult, CellDiff,
+    ColumnDiff, ColumnStatus, CompareOptions, CompareOutput, ConfigError, DenseTable, DiffOp,
+    DiffSummary, HeaderMode, MoveDisplayStrategy, MoveRecord, RowDiff, RowKind, SideBySideGrid,
+    StructuredDiff, TableAllocationError, TableView, Unit, DEFAULT_MAX_TABLE_BYTES,
+    DEFAULT_MAX_TABLE_CELLS,
 };
 pub use sheetsense_io::{
-    decode_bytes, is_excel_extension, read_csv_bytes, read_csv_file, read_excel_bytes,
-    read_excel_file, read_excel_sheet_bytes, read_tsv_bytes, sniff_delimiter, write_csv_string,
-    CsvReadOptions, DetectedEncoding, IoError, WorkbookData, WorkbookSheet,
+    decode_bytes, decode_bytes_checked, decode_bytes_with_encoding, is_excel_extension,
+    read_csv_bytes, read_csv_bytes_with_options, read_csv_file, read_csv_file_with_options,
+    read_csv_str, read_excel_bytes, read_excel_bytes_with_options, read_excel_file,
+    read_excel_file_with_options, read_excel_sheet_bytes, read_excel_sheet_bytes_with_options,
+    read_excel_sheet_file, read_excel_sheet_file_with_options, read_tsv_bytes, sniff_delimiter,
+    write_csv_string, CsvReadOptions, DecodeOutcome, DetectedEncoding, ExcelReadOptions, IoError,
+    TextEncoding, WorkbookData, WorkbookSheet, DEFAULT_MAX_WORKBOOK_CELLS,
 };
 pub use sheetsense_render::{
     build_highlighter, escape_html, escape_markdown_cell, pad_or_truncate_visual, render_ansi,
     render_ansi_with_options, render_highlighter_csv, render_highlighter_tsv, render_html_fragment,
     render_html_fragment_with_options, render_html_page, render_html_page_with_options,
     render_json, render_json_pretty, render_markdown, render_markdown_with_options,
-    strip_ansi_codes, AnsiOptions, HighlighterOptions, HighlighterOutput, HighlighterRowTag,
-    HtmlOptions, MarkdownOptions, RenderError,
+    sanitize_inline_text, strip_ansi_codes, AnsiOptions, HighlighterOptions, HighlighterOutput,
+    HighlighterRowTag, HtmlOptions, MarkdownOptions, RenderError,
 };
 pub use workbook::{SheetDiffReport, SheetStatus, WorkbookDiffReport, WorkbookDiffSummary};
 
-/// Unified error type returned by `SheetSense` parsing, filtering, and rendering APIs.
+/// Unified error type returned by `SheetSense` configuration validation, parsing, filtering, and rendering APIs.
 #[derive(Debug, thiserror::Error)]
 pub enum SheetSenseError {
-    /// I/O, encoding, CSV/TSV, or Excel workbook error.
+    /// Invalid comparison configuration (such as missing, ambiguous, or ignored primary keys).
+    #[error("Invalid comparison configuration: {0}")]
+    InvalidConfig(#[from] ConfigError),
+
+    /// I/O, encoding, resource-limit, CSV/TSV, or Excel workbook error.
     #[error(transparent)]
     Io(#[from] IoError),
 
@@ -46,7 +76,9 @@ fn materialize_dense_cow(view: &dyn TableView) -> DenseTable {
     }
     let width = view.width();
     let height = view.height();
-    let total = width.saturating_mul(height);
+    let Some(total) = width.checked_mul(height) else {
+        return DenseTable::empty();
+    };
     if total == 0 {
         return DenseTable::empty();
     }
@@ -72,6 +104,7 @@ struct RowSummaryAccum {
 }
 
 impl RowSummaryAccum {
+    #[cfg(feature = "rayon")]
     fn merge(&mut self, other: Self) {
         self.header_rows += other.header_rows;
         self.unchanged_rows += other.unchanged_rows;
@@ -90,6 +123,13 @@ fn compute_summary_fast(
     alignment: &AlignmentResult,
     options: &CompareOptions,
 ) -> DiffSummary {
+    // Under ordered `SplitDeleteInsert`, moved rows/columns decompose into deletions + insertions
+    // in `StructuredDiff`; delegate to `compute_diff_summary` so `report.summary()` and
+    // `report.structured_diff().summary` always match 100% (`P3-01`).
+    if options.ordered && options.move_strategy == MoveDisplayStrategy::SplitDeleteInsert {
+        return sheetsense_core::compute_diff_summary(left, right, alignment, options);
+    }
+
     let mut summary = DiffSummary::default();
     let mut paired_cols: Vec<(usize, usize, bool)> =
         Vec::with_capacity(alignment.col_units_follow.len());
@@ -594,25 +634,60 @@ pub type SheetSenseBuilder = TableDiffer;
 /// Alias for [`TableDiffer`] when orchestrating multi-sheet workbook comparisons.
 pub type WorkbookDiffer = TableDiffer;
 
-/// Fluent builder for configuring [`CompareOptions`] and executing table or workbook comparisons.
+/// Fluent builder for configuring [`CompareOptions`], I/O options, and executing table or workbook comparisons.
 #[derive(Debug, Clone, Default)]
 pub struct TableDiffer {
     options: CompareOptions,
+    csv_options: CsvReadOptions,
+    excel_options: ExcelReadOptions,
 }
 
 impl TableDiffer {
-    /// Creates a new [`TableDiffer`] with [`CompareOptions::default()`].
+    /// Creates a new [`TableDiffer`] with default comparison, CSV, and Excel options.
     #[inline]
     pub fn new() -> Self {
-        Self {
-            options: CompareOptions::default(),
-        }
+        Self::default()
     }
 
     /// Replaces the entire [`CompareOptions`] configuration.
     #[inline]
     pub fn options(mut self, options: CompareOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Replaces the [`CsvReadOptions`] used by CSV/TSV reader methods on this builder.
+    #[inline]
+    pub fn csv_options(mut self, csv_options: CsvReadOptions) -> Self {
+        self.csv_options = csv_options;
+        self
+    }
+
+    /// Replaces the [`ExcelReadOptions`] used by Excel/ODS reader methods on this builder.
+    #[inline]
+    pub fn excel_options(mut self, excel_options: ExcelReadOptions) -> Self {
+        self.excel_options = excel_options;
+        self
+    }
+
+    /// Overrides the single-byte field delimiter (e.g. `b';'`, `b'\t'`, `b'|'`, `b','`) for CSV inputs.
+    #[inline]
+    pub fn delimiter(mut self, delimiter: u8) -> Self {
+        self.csv_options.delimiter = Some(delimiter);
+        self
+    }
+
+    /// Sets the requested character encoding policy (`Auto`, `Utf8`, `Utf16Le`, `Utf16Be`, `Gb18030`) for CSV/TSV inputs.
+    #[inline]
+    pub fn encoding(mut self, encoding: TextEncoding) -> Self {
+        self.csv_options.encoding = encoding;
+        self
+    }
+
+    /// Enables or disables strict character decoding (rejecting invalid byte sequences or truncated UTF-16 trailing bytes).
+    #[inline]
+    pub fn strict_encoding(mut self, strict: bool) -> Self {
+        self.csv_options.strict_encoding = strict;
         self
     }
 
@@ -643,7 +718,7 @@ impl TableDiffer {
         self
     }
 
-    /// Configures whether row ordering is semantically meaningful (`true` by default).
+    /// Configures whether row/sheet ordering is semantically meaningful (`true` by default).
     #[inline]
     pub fn ordered(mut self, ordered: bool) -> Self {
         self.options.ordered = ordered;
@@ -711,15 +786,26 @@ impl TableDiffer {
         TableDiffReport::from_tables(old, new, self.options.clone())
     }
 
-    /// Decodes (UTF-8 / BOM / UTF-16 / GB18030) and diffs two CSV/TSV byte slices with auto-delimiter sniffing.
+    /// Strictly validates [`CompareOptions`] (including `primary_keys` existence, uniqueness, and
+    /// non-overlap with `ignored_columns`) against `old` and `new` before computing [`TableDiffReport`].
+    pub fn try_diff_tables(
+        &self,
+        old: &dyn TableView,
+        new: &dyn TableView,
+    ) -> Result<TableDiffReport, SheetSenseError> {
+        validate_options_for_tables(old, new, &self.options)?;
+        Ok(self.diff_tables(old, new))
+    }
+
+    /// Decodes (UTF-8 / BOM / UTF-16 / GB18030) and diffs two CSV/TSV byte slices.
     pub fn diff_csv_bytes(
         &self,
         old_csv: &[u8],
         new_csv: &[u8],
     ) -> Result<TableDiffReport, SheetSenseError> {
-        let old_table = read_csv_bytes(old_csv)?;
-        let new_table = read_csv_bytes(new_csv)?;
-        Ok(self.diff_tables(&old_table, &new_table))
+        let old_table = read_csv_bytes_with_options(old_csv, &self.csv_options)?;
+        let new_table = read_csv_bytes_with_options(new_csv, &self.csv_options)?;
+        self.try_diff_tables(&old_table, &new_table)
     }
 
     /// Decodes and diffs two tab-separated (`\t`) byte slices.
@@ -728,9 +814,13 @@ impl TableDiffer {
         old_tsv: &[u8],
         new_tsv: &[u8],
     ) -> Result<TableDiffReport, SheetSenseError> {
-        let old_table = read_tsv_bytes(old_tsv)?;
-        let new_table = read_tsv_bytes(new_tsv)?;
-        Ok(self.diff_tables(&old_table, &new_table))
+        let mut tsv_opts = self.csv_options;
+        if tsv_opts.delimiter.is_none() {
+            tsv_opts.delimiter = Some(b'\t');
+        }
+        let old_table = read_csv_bytes_with_options(old_tsv, &tsv_opts)?;
+        let new_table = read_csv_bytes_with_options(new_tsv, &tsv_opts)?;
+        self.try_diff_tables(&old_table, &new_table)
     }
 
     /// Reads and diffs two CSV or TSV files on disk.
@@ -739,9 +829,9 @@ impl TableDiffer {
         old_path: impl AsRef<Path>,
         new_path: impl AsRef<Path>,
     ) -> Result<TableDiffReport, SheetSenseError> {
-        let old_table = read_csv_file(old_path)?;
-        let new_table = read_csv_file(new_path)?;
-        Ok(self.diff_tables(&old_table, &new_table))
+        let old_table = read_csv_file_with_options(old_path, &self.csv_options)?;
+        let new_table = read_csv_file_with_options(new_path, &self.csv_options)?;
+        self.try_diff_tables(&old_table, &new_table)
     }
 
     /// Parses and diffs two optional in-memory Excel/ODS workbooks (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`).
@@ -753,14 +843,14 @@ impl TableDiffer {
         new_xlsx: Option<&[u8]>,
     ) -> Result<WorkbookDiffReport, SheetSenseError> {
         let old_wb = match old_xlsx {
-            Some(bytes) => Some(read_excel_bytes(bytes)?),
+            Some(bytes) => Some(read_excel_bytes_with_options(bytes, &self.excel_options)?),
             None => None,
         };
         let new_wb = match new_xlsx {
-            Some(bytes) => Some(read_excel_bytes(bytes)?),
+            Some(bytes) => Some(read_excel_bytes_with_options(bytes, &self.excel_options)?),
             None => None,
         };
-        Ok(self.diff_workbooks(old_wb.as_ref(), new_wb.as_ref()))
+        workbook::try_diff_workbooks(old_wb.as_ref(), new_wb.as_ref(), &self.options)
     }
 
     /// Reads and diffs two optional Excel/ODS workbook files on disk.
@@ -775,14 +865,14 @@ impl TableDiffer {
         let eff_new = normalize_side_path(new_path.as_ref().map(AsRef::as_ref));
 
         let old_wb = match eff_old {
-            Some(p) => Some(read_excel_file(p)?),
+            Some(p) => Some(read_excel_file_with_options(p, &self.excel_options)?),
             None => None,
         };
         let new_wb = match eff_new {
-            Some(p) => Some(read_excel_file(p)?),
+            Some(p) => Some(read_excel_file_with_options(p, &self.excel_options)?),
             None => None,
         };
-        Ok(self.diff_workbooks(old_wb.as_ref(), new_wb.as_ref()))
+        workbook::try_diff_workbooks(old_wb.as_ref(), new_wb.as_ref(), &self.options)
     }
 
     /// Diffs two pre-parsed [`WorkbookData`] structures (parallelized across worksheets via `rayon`).
@@ -794,9 +884,21 @@ impl TableDiffer {
         workbook::diff_workbooks(old_wb, new_wb, &self.options)
     }
 
+    /// Strictly validates [`CompareOptions`] across non-empty worksheets and diffs two [`WorkbookData`] structures.
+    pub fn try_diff_workbooks(
+        &self,
+        old_wb: Option<&WorkbookData>,
+        new_wb: Option<&WorkbookData>,
+    ) -> Result<WorkbookDiffReport, SheetSenseError> {
+        workbook::try_diff_workbooks(old_wb, new_wb, &self.options)
+    }
+
     /// Diffs two file paths (including Git external-diff invocations with `/dev/null` or `NUL` sides),
     /// auto-dispatching between multi-sheet Excel/ODS and CSV/TSV based on `logical_path_hint`,
     /// `new_path`, then `old_path`.
+    ///
+    /// When `sheet_filter` is `Some(sheet_name)` on Excel inputs, ONLY `sheet_name` is parsed from
+    /// disk (`P2-04`) so unrelated sheets are never materialized.
     pub fn diff_paths(
         &self,
         logical_path_hint: Option<&Path>,
@@ -815,44 +917,101 @@ impl TableDiffer {
 
         match kind {
             PathKind::Excel => {
-                let mut wb_report = self.diff_excel_files(eff_old, eff_new)?;
                 if let Some(sheet_name) = sheet_filter {
-                    wb_report = wb_report.filter_sheet(sheet_name)?;
+                    let old_single = match eff_old {
+                        Some(p) => match read_excel_sheet_file_with_options(
+                            p,
+                            sheet_name,
+                            &self.excel_options,
+                        ) {
+                            Ok(table) => Some(WorkbookData {
+                                sheets: vec![WorkbookSheet {
+                                    name: sheet_name.to_string(),
+                                    table,
+                                }],
+                            }),
+                            Err(IoError::SheetNotFound(_)) => {
+                                Some(WorkbookData { sheets: Vec::new() })
+                            }
+                            Err(e) => return Err(SheetSenseError::Io(e)),
+                        },
+                        None => None,
+                    };
+                    let new_single = match eff_new {
+                        Some(p) => match read_excel_sheet_file_with_options(
+                            p,
+                            sheet_name,
+                            &self.excel_options,
+                        ) {
+                            Ok(table) => Some(WorkbookData {
+                                sheets: vec![WorkbookSheet {
+                                    name: sheet_name.to_string(),
+                                    table,
+                                }],
+                            }),
+                            Err(IoError::SheetNotFound(_)) => {
+                                Some(WorkbookData { sheets: Vec::new() })
+                            }
+                            Err(e) => return Err(SheetSenseError::Io(e)),
+                        },
+                        None => None,
+                    };
+
+                    let old_has = old_single.as_ref().is_some_and(|w| !w.sheets.is_empty());
+                    let new_has = new_single.as_ref().is_some_and(|w| !w.sheets.is_empty());
+                    if !old_has && !new_has && (eff_old.is_some() || eff_new.is_some()) {
+                        return Err(SheetSenseError::Io(IoError::SheetNotFound(
+                            sheet_name.to_string(),
+                        )));
+                    }
+
+                    let wb_report = workbook::try_diff_workbooks(
+                        old_single.as_ref(),
+                        new_single.as_ref(),
+                        &self.options,
+                    )?;
+                    Ok(AnyDiffReport::Workbook(wb_report))
+                } else {
+                    let wb_report = self.diff_excel_files(eff_old, eff_new)?;
+                    Ok(AnyDiffReport::Workbook(wb_report))
                 }
-                Ok(AnyDiffReport::Workbook(wb_report))
             }
             PathKind::Tsv => {
+                let mut tsv_opts = self.csv_options;
+                if tsv_opts.delimiter.is_none() {
+                    tsv_opts.delimiter = Some(b'\t');
+                }
                 let old_table = match eff_old {
                     Some(p) => {
                         let bytes = std::fs::read(p).map_err(IoError::from)?;
-                        read_tsv_bytes(&bytes)?
+                        read_csv_bytes_with_options(&bytes, &tsv_opts)?
                     }
                     None => DenseTable::empty(),
                 };
                 let new_table = match eff_new {
                     Some(p) => {
                         let bytes = std::fs::read(p).map_err(IoError::from)?;
-                        read_tsv_bytes(&bytes)?
+                        read_csv_bytes_with_options(&bytes, &tsv_opts)?
                     }
                     None => DenseTable::empty(),
                 };
                 let _ = sheet_filter;
                 Ok(AnyDiffReport::Table(Box::new(
-                    self.diff_tables(&old_table, &new_table),
+                    self.try_diff_tables(&old_table, &new_table)?,
                 )))
             }
             PathKind::Csv => {
                 let old_table = match eff_old {
-                    Some(p) => read_csv_file(p)?,
+                    Some(p) => read_csv_file_with_options(p, &self.csv_options)?,
                     None => DenseTable::empty(),
                 };
                 let new_table = match eff_new {
-                    Some(p) => read_csv_file(p)?,
+                    Some(p) => read_csv_file_with_options(p, &self.csv_options)?,
                     None => DenseTable::empty(),
                 };
                 let _ = sheet_filter;
                 Ok(AnyDiffReport::Table(Box::new(
-                    self.diff_tables(&old_table, &new_table),
+                    self.try_diff_tables(&old_table, &new_table)?,
                 )))
             }
         }
@@ -894,6 +1053,14 @@ fn normalize_side_path(path: Option<&Path>) -> Option<&Path> {
     }
     Some(p)
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeDoctests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/usage.md")]
+struct UsageDoctests;
 
 #[cfg(test)]
 mod tests {
@@ -944,8 +1111,12 @@ mod tests {
                 .move_strategy(strategy)
                 .diff_tables(&left, &right);
 
-            // Confirm `side_by_side` starts uninitialized under default normalization flags.
             assert!(report.side_by_side.get().is_none());
+            assert_eq!(
+                report.summary(),
+                &report.structured_diff().summary,
+                "fast summary must match StructuredDiff::summary under {strategy:?}"
+            );
 
             let expected = sheetsense_core::build_side_by_side_grid(
                 &left,
@@ -1006,7 +1177,8 @@ mod tests {
     }
 
     #[test]
-    fn workbook_empty_short_circuit_and_filter_sheet_work() {
+    fn workbook_rename_reorder_and_empty_short_circuit_semantics() {
+        // 1. Distinct content -> Legacy Deleted + AddedTab Added
         let old_wb = WorkbookData {
             sheets: vec![
                 WorkbookSheet {
@@ -1019,7 +1191,7 @@ mod tests {
                 },
                 WorkbookSheet {
                     name: "Legacy".to_string(),
-                    table: make_table(&[&["k"], &["old"]]),
+                    table: make_table(&[&["old_k"], &["old_v"]]),
                 },
             ],
         };
@@ -1035,7 +1207,7 @@ mod tests {
                 },
                 WorkbookSheet {
                     name: "AddedTab".to_string(),
-                    table: make_table(&[&["k"], &["new"]]),
+                    table: make_table(&[&["new_k"], &["new_v"]]),
                 },
             ],
         };
@@ -1065,5 +1237,69 @@ mod tests {
             missing_err,
             SheetSenseError::Io(IoError::SheetNotFound(ref s)) if s == "DoesNotExist"
         ));
+
+        // 2. P1-09 Case 47: Exact name `B` locks first; remaining `A -> C` with identical content pairs as `Renamed`!
+        let tbl = make_table(&[&["id", "val"], &["r", "a"]]);
+        let wb_47_old = WorkbookData {
+            sheets: vec![
+                WorkbookSheet {
+                    name: "A".into(),
+                    table: tbl.clone(),
+                },
+                WorkbookSheet {
+                    name: "B".into(),
+                    table: tbl.clone(),
+                },
+            ],
+        };
+        let wb_47_new = WorkbookData {
+            sheets: vec![
+                WorkbookSheet {
+                    name: "B".into(),
+                    table: tbl.clone(),
+                },
+                WorkbookSheet {
+                    name: "C".into(),
+                    table: tbl.clone(),
+                },
+            ],
+        };
+        let rep_47 = SheetSense::builder().diff_workbooks(Some(&wb_47_old), Some(&wb_47_new));
+        assert!(rep_47.has_changes());
+        assert_eq!(rep_47.summary().renamed_sheets, 1);
+        assert_eq!(rep_47.summary().unchanged_sheets, 1);
+        let sheet_c = rep_47.sheet("C").expect("sheet C");
+        assert_eq!(sheet_c.status(), SheetStatus::Renamed);
+        assert_eq!(sheet_c.old_name(), Some("A"));
+        assert_eq!(sheet_c.new_name(), Some("C"));
+
+        // 3. P1-09 Case 48: Tab reorder only (`[One, Two]` -> `[Two, One]`) marks `moved_sheets == 1` and `has_changes() == true`!
+        let wb_48_old = WorkbookData {
+            sheets: vec![
+                WorkbookSheet {
+                    name: "One".into(),
+                    table: make_table(&[&["id"], &["1"]]),
+                },
+                WorkbookSheet {
+                    name: "Two".into(),
+                    table: make_table(&[&["id"], &["2"]]),
+                },
+            ],
+        };
+        let wb_48_new = WorkbookData {
+            sheets: vec![
+                WorkbookSheet {
+                    name: "Two".into(),
+                    table: make_table(&[&["id"], &["2"]]),
+                },
+                WorkbookSheet {
+                    name: "One".into(),
+                    table: make_table(&[&["id"], &["1"]]),
+                },
+            ],
+        };
+        let rep_48 = SheetSense::builder().diff_workbooks(Some(&wb_48_old), Some(&wb_48_new));
+        assert!(rep_48.has_changes());
+        assert_eq!(rep_48.summary().moved_sheets, 1);
     }
 }

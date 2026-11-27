@@ -22,14 +22,20 @@ pub enum HighlighterRowTag {
     IndexHeader,
     /// Column schema action row (`"!"`), emitted when columns are added, deleted, renamed, or moved.
     ColumnSchema,
-    /// Frozen header or metadata row (`"@@"`).
+    /// Primary column-name header row (`"@@"`).
     Header,
+    /// Secondary frozen metadata header row using `@`-prefixed Daff metadata grammar
+    /// (`"@"` unchanged, `"@+++"` inserted, `"@---"` deleted, `"@->"` modified, `"@+"` column addition).
+    MetaHeader(String),
     /// Newly inserted data row (`"+++"`).
     Inserted,
     /// Deleted data row (`"---"`).
     Deleted,
     /// Modified stationary data row using the collision-free arrow (e.g. `"->"` or `"-->"`).
     Modified(String),
+    /// Stationary otherwise-unchanged data row carrying values for newly added columns (`"+"`),
+    /// required by `daff patch` so added-column values are populated instead of `null`.
+    ColumnAddition,
     /// Moved data row with no cell modifications (`":"`).
     Moved,
     /// Moved data row that also has modified cells (e.g. `":->"` or `":-->"`).
@@ -48,9 +54,11 @@ impl HighlighterRowTag {
             Self::IndexHeader => "@:@",
             Self::ColumnSchema => "!",
             Self::Header => "@@",
+            Self::MetaHeader(tag) => tag.as_str(),
             Self::Inserted => "+++",
             Self::Deleted => "---",
             Self::Modified(arrow) => arrow.as_str(),
+            Self::ColumnAddition => "+",
             Self::Moved => ":",
             Self::MovedModified(tag) => tag.as_str(),
             Self::Elided => "...",
@@ -158,11 +166,11 @@ pub fn build_highlighter_with_options(
                 let Some(row) = diff.rows.get(*r_idx) else {
                     continue;
                 };
-                let tag = classify_row_tag(row, &arrow);
                 let is_key_row = match diff.key_row_index {
                     Some(kr) => kr == *r_idx,
                     None => true,
                 };
+                let tag = classify_row_tag(row, is_key_row, &arrow);
 
                 let mut row_cells = Vec::with_capacity(out_width);
                 row_cells.push(tag.as_str().to_string());
@@ -239,9 +247,40 @@ fn format_column_schema_marker(col: &ColumnDiff) -> String {
     }
 }
 
-fn classify_row_tag(row: &RowDiff, arrow: &str) -> HighlighterRowTag {
+/// Computes the column-0 marker for a secondary frozen metadata header row (`!is_key_row`).
+pub(crate) fn classify_meta_header_marker(row: &RowDiff, arrow: &str) -> String {
+    match (row.unit.left, row.unit.right) {
+        (None, Some(_)) => "@+++".to_string(),
+        (Some(_), None) => "@---".to_string(),
+        _ => {
+            let has_mod = row
+                .cells
+                .iter()
+                .any(|c| matches!(c, CellDiff::Modified { .. }));
+            if has_mod {
+                format!("@{arrow}")
+            } else if row
+                .cells
+                .iter()
+                .any(|c| matches!(c, CellDiff::Inserted(s) if !s.is_empty()))
+            {
+                "@+".to_string()
+            } else {
+                "@".to_string()
+            }
+        }
+    }
+}
+
+fn classify_row_tag(row: &RowDiff, is_key_row: bool, arrow: &str) -> HighlighterRowTag {
     match row.kind {
-        RowKind::Header => HighlighterRowTag::Header,
+        RowKind::Header => {
+            if is_key_row {
+                HighlighterRowTag::Header
+            } else {
+                HighlighterRowTag::MetaHeader(classify_meta_header_marker(row, arrow))
+            }
+        }
         RowKind::Inserted => HighlighterRowTag::Inserted,
         RowKind::Deleted => HighlighterRowTag::Deleted,
         RowKind::Modified => {
@@ -254,6 +293,8 @@ fn classify_row_tag(row: &RowDiff, arrow: &str) -> HighlighterRowTag {
         RowKind::Unchanged => {
             if row.is_moved {
                 HighlighterRowTag::Moved
+            } else if row.cells.iter().any(|c| matches!(c, CellDiff::Inserted(_))) {
+                HighlighterRowTag::ColumnAddition
             } else {
                 HighlighterRowTag::Unchanged
             }
@@ -310,7 +351,6 @@ mod tests {
 
     #[test]
     fn test_dynamic_arrow_upgrade_preserves_literal_arrows_and_ellipsis() {
-        // Stage 1: Cells contain "Lv1->Lv2" and "..." -> arrow must upgrade to "-->".
         let left = make_table(&[
             &["id", "upgrade_path", "atk", "notes"],
             &["1", "Lv1->Lv2", "10", "..."],
@@ -336,13 +376,10 @@ mod tests {
                 HighlighterRowTag::Unchanged,
             ]
         );
-        // Unchanged cells with "Lv1->Lv2" and "..." remain completely untouched
         assert_eq!(hl.table.cell(2, 1), Some("Lv1->Lv2"));
         assert_eq!(hl.table.cell(4, 1), Some("..."));
-        // Modified cell uses upgraded "-->"
         assert_eq!(hl.table.cell(3, 1), Some("10-->18"));
 
-        // Stage 2: Also include "A-->B" in a cell -> arrow must upgrade to "--->".
         let left2 = make_table(&[
             &["id", "path", "chain", "atk"],
             &["1", "Lv1->Lv2", "A-->B", "10"],
@@ -362,12 +399,41 @@ mod tests {
     }
 
     #[test]
+    fn test_p1_01_added_column_emits_plus_row_tag_and_retains_values_when_folded() {
+        let left = make_table(&[
+            &["id", "name", "score"],
+            &["1", "Alice", "10"],
+            &["2", "Bob", "20"],
+            &["3", "Chao", "30"],
+        ]);
+        let right = make_table(&[
+            &["id", "name", "region", "score"],
+            &["1", "Alice", "CN", "10"],
+            &["2", "Bob", "US", "20"],
+            &["3", "Chao", "CN", "30"],
+        ]);
+
+        let opts = CompareOptions::default(); // `show_unchanged_rows: false`
+        let diff = compare_tables(&left, &right, &opts).structured;
+        let hl = build_highlighter(&diff, &opts);
+        assert_eq!(
+            hl.row_tags,
+            vec![
+                HighlighterRowTag::ColumnSchema,
+                HighlighterRowTag::Header,
+                HighlighterRowTag::ColumnAddition,
+                HighlighterRowTag::ColumnAddition,
+                HighlighterRowTag::ColumnAddition,
+            ]
+        );
+        let csv_out = render_highlighter_csv(&diff, &opts).expect("CSV render");
+        assert!(csv_out.contains("+,1,Alice,CN,10"));
+        assert!(csv_out.contains("+,2,Bob,US,20"));
+        assert!(csv_out.contains("+,3,Chao,CN,30"));
+    }
+
+    #[test]
     fn test_column_schema_row_renamed_moved_inserted_deleted_and_luban_headers() {
-        // Multi-row Luban header where:
-        // - col "legacy" is deleted ("---")
-        // - col "atk" is renamed to "attack" ("(atk)") AND its ##desc row is edited
-        // - col "def" and "hp" swap order (moved ":")
-        // - col "crit" is newly inserted ("+++")
         let left = make_table(&[
             &["##var", "legacy", "atk", "hp", "def"],
             &["##desc", "旧字段", "攻击", "生命", "防御"],
@@ -377,6 +443,7 @@ mod tests {
         ]);
         let right = make_table(&[
             &["##var", "attack", "def", "hp", "crit"],
+            &["##tag", "client", "client", "client", "client"],
             &["##desc", "物理攻击", "防御", "生命", "暴击"],
             &["1", "10", "5", "100", "5%"],
             &["2", "20", "8", "200", "10%"],
@@ -387,17 +454,24 @@ mod tests {
         let diff = compare_tables(&left, &right, &opts).structured;
         let hl = build_highlighter(&diff, &opts);
 
-        // Row 0 must be `!` ColumnSchema
         assert_eq!(hl.row_tags.first(), Some(&HighlighterRowTag::ColumnSchema));
         assert_eq!(hl.table.cell(0, 0), Some("!"));
 
-        // Find unified column positions in the highlighter table (offset by +1 for tag col)
         let header_row_idx = hl
             .row_tags
             .iter()
             .position(|t| *t == HighlighterRowTag::Header)
-            .expect("should have header row");
-        let desc_row_idx = header_row_idx + 1;
+            .expect("should have primary @@ header row");
+        // Inserted `##tag` metadata row uses `@+++`, modified `##desc` metadata row uses `@->`!
+        assert_eq!(
+            hl.row_tags.get(header_row_idx + 1),
+            Some(&HighlighterRowTag::MetaHeader("@+++".to_string()))
+        );
+        let desc_row_idx = header_row_idx + 2;
+        assert_eq!(
+            hl.row_tags.get(desc_row_idx),
+            Some(&HighlighterRowTag::MetaHeader("@->".to_string()))
+        );
 
         let width = hl.table.width();
         let schema_row: Vec<&str> = (0..width)
@@ -410,15 +484,12 @@ mod tests {
             .map(|c| hl.table.cell(c, desc_row_idx).unwrap_or(""))
             .collect();
 
-        // Deleted `legacy` column has "---" in `!` and "legacy" in `@@`
         let legacy_pos = key_header_row
             .iter()
             .position(|&s| s == "legacy")
             .expect("legacy col present");
         assert_eq!(schema_row.get(legacy_pos).copied(), Some("---"));
 
-        // Renamed `atk` -> `attack` column has "(atk)" in `!`, "attack" in key `@@`,
-        // and "攻击->物理攻击" in secondary `##desc` `@@`!
         let attack_pos = key_header_row
             .iter()
             .position(|&s| s == "attack")
@@ -429,14 +500,11 @@ mod tests {
             Some("攻击->物理攻击")
         );
 
-        // Inserted `crit` column has "+++" in `!` and "crit" in `@@`
         let crit_pos = key_header_row
             .iter()
             .position(|&s| s == "crit")
             .expect("crit col present");
         assert_eq!(schema_row.get(crit_pos).copied(), Some("+++"));
-
-        // At least one of `def` / `hp` is marked moved `":"` in `!`
         assert!(schema_row.contains(&":"));
     }
 
@@ -448,8 +516,6 @@ mod tests {
             &["2", "alpha2", "beta2"],
             &["3", "alpha3", "beta3"],
         ]);
-        // Swap `old_a` and `old_b` within the post-`id` gap while renaming both,
-        // and move row "3" to the top without modifying any of its cells!
         let right = make_table(&[
             &["id", "new_b", "new_a"],
             &["3", "beta3", "alpha3"],
@@ -462,13 +528,11 @@ mod tests {
         let hl = build_highlighter(&diff, &opts);
 
         assert_eq!(hl.row_tags.first(), Some(&HighlighterRowTag::ColumnSchema));
-        // Col 2 (`new_b`) is renamed `(old_b)`, Col 3 (`new_a`) is moved + renamed `:(old_a)`
         assert_eq!(hl.table.cell(2, 0), Some("(old_b)"));
         assert_eq!(hl.table.cell(2, 1), Some("new_b"));
         assert_eq!(hl.table.cell(3, 0), Some(":(old_a)"));
         assert_eq!(hl.table.cell(3, 1), Some("new_a"));
 
-        // Row "3" moved without cell edits -> `HighlighterRowTag::Moved` (":")
         assert!(hl.row_tags.contains(&HighlighterRowTag::Moved));
         assert!(hl.row_tags.contains(&HighlighterRowTag::Header));
     }
@@ -502,7 +566,6 @@ mod tests {
             .row_tags
             .contains(&HighlighterRowTag::Modified("->".to_string())));
 
-        // Force `@:@` on a headed table with `always_include_index_row: true`
         let headed_left = make_table(&[&["id", "val"], &["1", "10"]]);
         let headed_right = make_table(&[&["id", "val"], &["1", "10"]]);
         let headed_diff =
@@ -525,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn test_context_folding_and_moved_rows_and_csv_tsv_rendering() {
+    fn test_context_folding_retains_key_column_and_renders_csv_tsv() {
         let left = make_table(&[
             &["id", "c1", "c2", "c3", "target"],
             &["1", "a", "b", "c", "10"],
@@ -535,7 +598,6 @@ mod tests {
             &["5", "a", "b", "c", "50"],
             &["6", "a", "b", "c", "60"],
         ]);
-        // Row 6 moved to top and modified; rows 2..5 unchanged -> middle rows & unchanged cols fold!
         let right = make_table(&[
             &["id", "c1", "c2", "c3", "target"],
             &["6", "a", "b", "c", "66"],
@@ -556,7 +618,6 @@ mod tests {
         let diff = compare_tables(&left, &right, &opts).structured;
         let hl = build_highlighter(&diff, &opts);
 
-        // Expect Header ("@@"), MovedModified (":->"), context row (""), and Elided ("...")
         assert_eq!(
             hl.row_tags,
             vec![
@@ -566,21 +627,19 @@ mod tests {
                 HighlighterRowTag::Elided,
             ]
         );
-        // Columns 0..4 (`id, c1, c2, c3`) folded into `"..."`, keeping `target`
-        assert_eq!(hl.table.cell(1, 0), Some("..."));
-        assert_eq!(hl.table.cell(2, 0), Some("target"));
-        assert_eq!(hl.table.cell(2, 1), Some("60->66"));
-        assert_eq!(hl.table.cell(0, 3), Some("..."));
-        assert_eq!(hl.table.cell(1, 3), Some("..."));
-        assert_eq!(hl.table.cell(2, 3), Some("..."));
+        // Key column `id` is retained (`P2-06`), `c1..c3` fold into `"..."`, keeping `target`!
+        assert_eq!(hl.table.cell(1, 0), Some("id"));
+        assert_eq!(hl.table.cell(2, 0), Some("..."));
+        assert_eq!(hl.table.cell(3, 0), Some("target"));
+        assert_eq!(hl.table.cell(3, 1), Some("60->66"));
 
         let csv_out = render_highlighter_csv(&diff, &opts).expect("CSV render must succeed");
-        assert!(csv_out.contains("@@,...,target"));
-        assert!(csv_out.contains(":->,...,60->66"));
+        assert!(csv_out.contains("@@,id,...,target"));
+        assert!(csv_out.contains(":->,6,...,60->66"));
 
         let tsv_out = render_highlighter_tsv(&diff, &opts).expect("TSV render must succeed");
-        assert!(tsv_out.contains("@@\t...\ttarget"));
-        assert!(tsv_out.contains(":->\t...\t60->66"));
+        assert!(tsv_out.contains("@@\tid\t...\ttarget"));
+        assert!(tsv_out.contains(":->\t6\t...\t60->66"));
     }
 
     #[test]

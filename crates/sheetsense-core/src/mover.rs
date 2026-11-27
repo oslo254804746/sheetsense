@@ -76,50 +76,67 @@ pub fn detect_moved_pairs(pairs_sorted_by_right: &[(usize, usize)]) -> Vec<bool>
     }
 
     if blocks.len() <= GREEDY_BLOCK_LIMIT {
-        detect_moved_greedy(n, &blocks)
+        detect_moved_block_dp(n, &blocks)
     } else {
         detect_moved_lis(pairs_sorted_by_right)
     }
 }
 
-#[inline]
-fn blocks_conflict(a: Block, b: Block) -> bool {
-    if a.dest_pos < b.dest_pos {
-        a.src_pos.saturating_add(a.len) > b.src_pos
-    } else if b.dest_pos < a.dest_pos {
-        b.src_pos.saturating_add(b.len) > a.src_pos
-    } else {
-        false
+/// Exact block-preserving minimum-move dynamic programming for `<= 512` contiguous blocks.
+///
+/// Because every `Block` is consecutive in both `left` (`src_pos..src_pos + len`) and `right`
+/// (`dest_pos..dest_pos + len`) and physical indices are 1-to-1, an optimal Longest Increasing
+/// Subsequence never splits a block internally. Maximizing total retained elements across
+/// non-conflicting blocks (`prev.src_pos + prev.len <= curr.src_pos`) yields the exact global
+/// minimum moved element count while breaking ties deterministically toward longer / earlier blocks.
+fn detect_moved_block_dp(total_pairs: usize, blocks: &[Block]) -> Vec<bool> {
+    let k = blocks.len();
+    // Score tuple: `(total_retained_elements, max_block_len_in_chain, Reverse(first_block_id))`
+    let mut best_score: Vec<(usize, usize, std::cmp::Reverse<usize>)> = Vec::with_capacity(k);
+    let mut prev_block: Vec<Option<usize>> = vec![None; k];
+
+    for i in 0..k {
+        let bi = blocks[i];
+        let mut cur_best = (bi.len, bi.len, std::cmp::Reverse(bi.id));
+        let mut cur_prev = None;
+
+        for j in 0..i {
+            let bj = blocks[j];
+            if bj.src_pos.saturating_add(bj.len) <= bi.src_pos {
+                let (prev_elems, prev_max_len, first_id) = best_score[j];
+                let candidate = (
+                    prev_elems.saturating_add(bi.len),
+                    prev_max_len.max(bi.len),
+                    first_id,
+                );
+                if candidate > cur_best {
+                    cur_best = candidate;
+                    cur_prev = Some(j);
+                }
+            }
+        }
+
+        best_score.push(cur_best);
+        prev_block[i] = cur_prev;
     }
-}
 
-fn detect_moved_greedy(total_pairs: usize, blocks: &[Block]) -> Vec<bool> {
-    let mut order: Vec<usize> = (0..blocks.len()).collect();
-    order.sort_by(|&ia, &ib| {
-        let ba = blocks[ia];
-        let bb = blocks[ib];
-        bb.len.cmp(&ba.len).then_with(|| ba.id.cmp(&bb.id))
-    });
+    let mut best_end = 0usize;
+    for i in 1..k {
+        if best_score[i] > best_score[best_end] {
+            best_end = i;
+        }
+    }
 
-    let mut removed = vec![false; blocks.len()];
-    for (pos, &ref_id) in order.iter().enumerate() {
-        if removed[ref_id] {
-            continue;
-        }
-        let ref_b = blocks[ref_id];
-        for &cand_id in &order[(pos + 1)..] {
-            if removed[cand_id] {
-                continue;
-            }
-            if blocks_conflict(ref_b, blocks[cand_id]) {
-                removed[cand_id] = true;
-            }
-        }
+    let mut is_stationary_block = vec![false; k];
+    let mut cursor = Some(best_end);
+    while let Some(idx) = cursor {
+        is_stationary_block[idx] = true;
+        cursor = prev_block[idx];
     }
 
     let mut moved = vec![false; total_pairs];
-    for (block_idx, &is_removed) in removed.iter().enumerate() {
-        if is_removed {
+    for (block_idx, &keep_stationary) in is_stationary_block.iter().enumerate() {
+        if !keep_stationary {
             let b = blocks[block_idx];
             let end = b.dest_pos.saturating_add(b.len);
             if let Some(slice) = moved.get_mut(b.dest_pos..end) {

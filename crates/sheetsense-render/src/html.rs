@@ -8,6 +8,7 @@ use sheetsense_core::{
 use similar::{ChangeTag, TextDiff};
 
 use crate::folding::{compute_visible_cols, compute_visible_rows, VisibleItem};
+use crate::highlighter::classify_meta_header_marker;
 
 /// Configuration options controlling HTML diff rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,11 +339,20 @@ fn render_header_row(
         (Some(_), None) => "ss-header-row ss-row-del",
         _ => "ss-header-row",
     };
+    let is_key_row = match diff.key_row_index {
+        Some(kr) => kr == r_idx,
+        None => true,
+    };
+    let hdr_marker = if is_key_row {
+        "@@".to_string()
+    } else {
+        classify_meta_header_marker(row, "->")
+    };
     out.push_str("<tr class=\"");
     out.push_str(row_class);
-    out.push_str("\"><th class=\"ss-marker\">@@</th>");
-
-    let is_key_row = diff.key_row_index == Some(r_idx);
+    out.push_str("\"><th class=\"ss-marker\">");
+    out.push_str(&escape_html(&hdr_marker));
+    out.push_str("</th>");
 
     for vis_col in visible_cols {
         match *vis_col {
@@ -392,7 +402,13 @@ fn render_data_row(
         (RowKind::Modified, true) => ("ss-row-mod ss-row-moved", ":->"),
         (RowKind::Modified, false) => ("ss-row-mod", "->"),
         (RowKind::Unchanged | RowKind::Header, true) => ("ss-row-unchanged ss-row-moved", ":"),
-        (RowKind::Unchanged | RowKind::Header, false) => ("ss-row-unchanged", ""),
+        (RowKind::Unchanged | RowKind::Header, false) => {
+            if row.cells.iter().any(|c| matches!(c, CellDiff::Inserted(_))) {
+                ("ss-row-unchanged ss-row-col-ins", "+")
+            } else {
+                ("ss-row-unchanged", "")
+            }
+        }
     };
 
     out.push_str("<tr class=\"");
@@ -478,8 +494,13 @@ fn visualize_whitespace_chars(raw: &str) -> String {
         match ch {
             ' ' => out.push('\u{2423}'),
             '\t' => out.push('\u{21e5}'),
-            '\r' => {}
+            '\r' => out.push('\u{240d}'),
             '\n' => out.push_str("\u{21b5}\n"),
+            '\u{00a0}' => out.push('\u{237d}'),
+            '\u{3000}' => out.push('\u{2b1a}'),
+            c if c.is_whitespace() => {
+                out.push_str(&format!("[U+{:04X}]", c as u32));
+            }
             _ => out.push(ch),
         }
     }

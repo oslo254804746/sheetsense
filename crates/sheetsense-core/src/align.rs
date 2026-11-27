@@ -7,7 +7,205 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use crate::index::IndexPair;
 use crate::mover::detect_moved_pairs;
 use crate::options::{CompareOptions, HeaderMode, MoveDisplayStrategy, Unit};
-use crate::table::{cells_equal, normalize_cell, DenseTable, InternedPair, TableView};
+use crate::table::{
+    cells_equal, normalize_cell, numbers_within_epsilon, DenseTable, InternedPair, TableView,
+};
+
+/// Validation error returned when caller-supplied [`CompareOptions`] conflict with the input tables
+/// (for example, requesting a non-existent, duplicate/ambiguous, or ignored primary key column).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// `options.ignore_epsilon` was negative or `NaN`.
+    InvalidEpsilon(String),
+    /// Explicit `primary_keys` were requested with `HeaderMode::None` or no header row could be resolved.
+    PrimaryKeyRequiresHeader {
+        /// Requested primary key column name.
+        key: String,
+    },
+    /// A column was listed in both `primary_keys` and `ignored_columns`.
+    PrimaryKeyIgnored {
+        /// Conflicting column name.
+        key: String,
+    },
+    /// A requested `primary_keys` column was not found in the table header(s).
+    PrimaryKeyNotFound {
+        /// Missing primary key column name.
+        key: String,
+    },
+    /// A requested `primary_keys` column matched multiple duplicate columns or failed to form a single paired column.
+    PrimaryKeyAmbiguous {
+        /// Ambiguous primary key column name.
+        key: String,
+    },
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEpsilon(msg) => write!(f, "invalid numeric epsilon: {msg}"),
+            Self::PrimaryKeyRequiresHeader { key } => write!(
+                f,
+                "explicit primary key `{key}` requires a table header row (cannot be used when no header row exists)"
+            ),
+            Self::PrimaryKeyIgnored { key } => write!(
+                f,
+                "primary key column `{key}` cannot also be listed in ignored columns"
+            ),
+            Self::PrimaryKeyNotFound { key } => {
+                write!(f, "primary key column `{key}` was not found in table headers")
+            }
+            Self::PrimaryKeyAmbiguous { key } => write!(
+                f,
+                "primary key column `{key}` is ambiguous (duplicate header or unpaired across tables)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Strictly validates caller-supplied [`CompareOptions`] against `left` and `right` tables.
+///
+/// Verifies:
+/// 1. `options.ignore_epsilon` (when `Some`) is non-negative and not `NaN`.
+/// 2. Every requested `options.primary_keys` column is not in `options.ignored_columns`, resolves
+///    under an active header row, and uniquely identifies a single column (and single paired column
+///    when both tables are non-empty).
+pub fn validate_options_for_tables(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    options: &CompareOptions,
+) -> Result<(), ConfigError> {
+    if let Some(eps) = options.ignore_epsilon {
+        if eps.is_nan() || eps < 0.0 {
+            return Err(ConfigError::InvalidEpsilon(format!("{eps}")));
+        }
+    }
+
+    if options.primary_keys.is_empty() {
+        return Ok(());
+    }
+
+    let ignored_set: FxHashSet<String> = options
+        .ignored_columns
+        .iter()
+        .map(|s| normalize_cell(s, options.ignore_whitespace, options.ignore_case).into_owned())
+        .collect();
+
+    for pk in &options.primary_keys {
+        let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
+        if ignored_set.contains(pk_norm.as_ref()) {
+            return Err(ConfigError::PrimaryKeyIgnored { key: pk.clone() });
+        }
+    }
+
+    let a_empty = left.is_effectively_empty();
+    let b_empty = right.is_effectively_empty();
+    if a_empty && b_empty {
+        return Ok(());
+    }
+
+    if matches!(options.header_mode, HeaderMode::None) {
+        return Err(ConfigError::PrimaryKeyRequiresHeader {
+            key: options.primary_keys[0].clone(),
+        });
+    }
+
+    if a_empty || b_empty {
+        let non_empty = if a_empty { right } else { left };
+        let single_hdr = detect_headers(non_empty, non_empty, options);
+        let Some(kr) = single_hdr.key_row_left else {
+            return Err(ConfigError::PrimaryKeyRequiresHeader {
+                key: options.primary_keys[0].clone(),
+            });
+        };
+        let w = non_empty.width();
+        for pk in &options.primary_keys {
+            let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
+            let matches_count = (0..w)
+                .filter(|&c| {
+                    let raw = non_empty.cell(c, kr).unwrap_or("");
+                    normalize_cell(raw, options.ignore_whitespace, options.ignore_case) == pk_norm
+                })
+                .count();
+            if matches_count == 0 {
+                return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+            }
+            if matches_count > 1 {
+                return Err(ConfigError::PrimaryKeyAmbiguous { key: pk.clone() });
+            }
+        }
+        return Ok(());
+    }
+
+    let hdr = detect_headers(left, right, options);
+    let (Some(kr_a), Some(kr_b)) = (hdr.key_row_left, hdr.key_row_right) else {
+        return Err(ConfigError::PrimaryKeyRequiresHeader {
+            key: options.primary_keys[0].clone(),
+        });
+    };
+    let col_align = align_columns(left, right, &hdr, options);
+
+    let wa = left.width();
+    let wb = right.width();
+    for pk in &options.primary_keys {
+        let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
+        let cnt_a = (0..wa)
+            .filter(|&ca| {
+                let raw = left.cell(ca, kr_a).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case) == pk_norm
+            })
+            .count();
+        let cnt_b = (0..wb)
+            .filter(|&cb| {
+                let raw = right.cell(cb, kr_b).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case) == pk_norm
+            })
+            .count();
+
+        if cnt_a == 0 && cnt_b == 0 {
+            return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+        }
+        if cnt_a > 1 || cnt_b > 1 {
+            return Err(ConfigError::PrimaryKeyAmbiguous { key: pk.clone() });
+        }
+
+        let paired_hits = col_align
+            .units_follow
+            .iter()
+            .enumerate()
+            .filter(|&(idx, unit)| {
+                if col_align.ignored_flags.get(idx).copied().unwrap_or(false) {
+                    return false;
+                }
+                let Some((ca, cb)) = unit.left.zip(unit.right) else {
+                    return false;
+                };
+                let na = normalize_cell(
+                    left.cell(ca, kr_a).unwrap_or(""),
+                    options.ignore_whitespace,
+                    options.ignore_case,
+                );
+                let nb = normalize_cell(
+                    right.cell(cb, kr_b).unwrap_or(""),
+                    options.ignore_whitespace,
+                    options.ignore_case,
+                );
+                let is_renamed = col_align.renamed_flags.get(idx).copied().unwrap_or(false);
+                (na == pk_norm && nb == pk_norm) || (is_renamed && (na == pk_norm || nb == pk_norm))
+            })
+            .count();
+
+        if paired_hits == 0 {
+            return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+        }
+        if paired_hits > 1 {
+            return Err(ConfigError::PrimaryKeyAmbiguous { key: pk.clone() });
+        }
+    }
+
+    Ok(())
+}
 
 /// Complete output of the 4-stage tabular column and row alignment engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +227,9 @@ pub struct AlignmentResult {
     pub col_renamed_flags: Vec<bool>,
     /// Per-column flag indicating whether the column in `col_units_follow` is excluded via `ignored_columns`.
     pub col_ignored_flags: Vec<bool>,
+    /// Per-column flag indicating whether the column served as an explicit or primary heuristic key.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub col_key_flags: Vec<bool>,
     /// Unified row alignment units (frozen headers followed by data rows) under `FollowTarget`.
     pub row_units_follow: Vec<Unit>,
     /// Per-row flag indicating whether the row in `row_units_follow` moved.
@@ -48,6 +249,7 @@ impl AlignmentResult {
             col_moved_flags: Vec::new(),
             col_renamed_flags: Vec::new(),
             col_ignored_flags: Vec::new(),
+            col_key_flags: Vec::new(),
             row_units_follow: Vec::new(),
             row_moved_flags: Vec::new(),
             row_is_header: Vec::new(),
@@ -107,13 +309,34 @@ pub fn stationary_barrier_merge(
     (units, moved_flags)
 }
 
+fn is_strictly_monotonic_both_sides(units: &[Unit]) -> bool {
+    let mut prev_l: Option<usize> = None;
+    let mut prev_r: Option<usize> = None;
+    for u in units {
+        if let Some(l) = u.left {
+            if prev_l.is_some_and(|pl| l <= pl) {
+                return false;
+            }
+            prev_l = Some(l);
+        }
+        if let Some(r) = u.right {
+            if prev_r.is_some_and(|pr| r <= pr) {
+                return false;
+            }
+            prev_r = Some(r);
+        }
+    }
+    true
+}
+
 /// Adapts a `FollowTarget` unit sequence into the requested `MoveDisplayStrategy`.
 ///
 /// - `MoveDisplayStrategy::FollowTarget`: clones the unified units and moved flags directly.
-/// - `MoveDisplayStrategy::SplitDeleteInsert`: decomposes moved bilateral units `(Some(l), Some(r))`
-///   into a pure deletion `Unit::deleted(l)` and a pure insertion `Unit::inserted(r)`, re-sorts
+/// - `MoveDisplayStrategy::SplitDeleteInsert`: decomposes any moved or order-crossing bilateral
+///   units `(Some(l), Some(r))` into `Unit::deleted(l)` and `Unit::inserted(r)`, re-sorts
 ///   `remotes` by `right` and `locals` by `left`, and runs `stationary_barrier_merge`.
-///   Both left physical indices and right physical indices in the output are strictly monotonic.
+///   Guarantees both left and right physical indices in the output are strictly monotonic even
+///   when `moved_flags` was cleared under `ordered == false`.
 pub fn units_for_strategy(
     units_follow: &[Unit],
     moved_flags: &[bool],
@@ -127,17 +350,38 @@ pub fn units_for_strategy(
             (units_follow.to_vec(), flags)
         }
         MoveDisplayStrategy::SplitDeleteInsert => {
-            if !moved_flags.iter().any(|&m| m) {
+            let has_explicit_moves = moved_flags.iter().any(|&m| m);
+            if !has_explicit_moves && is_strictly_monotonic_both_sides(units_follow) {
                 return (units_follow.to_vec(), vec![false; units_follow.len()]);
+            }
+
+            let mut pairs_by_right: Vec<(usize, usize)> = units_follow
+                .iter()
+                .filter_map(|u| u.left.zip(u.right))
+                .collect();
+            pairs_by_right.sort_by_key(|&(_, r)| r);
+            let detected_crossing = detect_moved_pairs(&pairs_by_right);
+
+            let mut crossing_set: FxHashSet<(usize, usize)> = FxHashSet::default();
+            for (&pair, &is_cross) in pairs_by_right.iter().zip(&detected_crossing) {
+                if is_cross {
+                    crossing_set.insert(pair);
+                }
+            }
+            for (i, &unit) in units_follow.iter().enumerate() {
+                if moved_flags.get(i).copied().unwrap_or(false) {
+                    if let (Some(l), Some(r)) = (unit.left, unit.right) {
+                        crossing_set.insert((l, r));
+                    }
+                }
             }
 
             let mut remotes: Vec<(Unit, bool)> = Vec::with_capacity(units_follow.len());
             let mut locals: Vec<Unit> = Vec::new();
 
-            for (i, &unit) in units_follow.iter().enumerate() {
-                let is_moved = moved_flags.get(i).copied().unwrap_or(false);
-                if is_moved {
-                    if let (Some(l), Some(r)) = (unit.left, unit.right) {
+            for &unit in units_follow {
+                if let (Some(l), Some(r)) = (unit.left, unit.right) {
+                    if crossing_set.contains(&(l, r)) {
                         remotes.push((Unit::inserted(r), false));
                         locals.push(Unit::deleted(l));
                         continue;
@@ -162,7 +406,7 @@ pub fn units_for_strategy(
 /// 0. Empty / degenerate boundary short-circuit.
 /// 1. Header detection (including Luban `##` multi-row metadata freezing) & two-level column alignment.
 /// 2. Multi-subset high-cardinality unique key indexing with `f64` quality gating.
-/// 3. 4-pass forward/backward neighbor propagation (+ unordered hash bucket fallback when `!ordered`).
+/// 3. 4-pass forward/backward neighbor propagation (+ unordered matching fallback when `!ordered`).
 /// 4. Minimum-block `Mover` detection + `stationary_barrier_merge` unified ordering.
 pub fn align_tables(
     left: &dyn TableView,
@@ -187,6 +431,7 @@ pub fn align_tables(
             col_moved_flags: vec![false; wb],
             col_renamed_flags: vec![false; wb],
             col_ignored_flags: vec![false; wb],
+            col_key_flags: vec![false; wb],
             row_units_follow: (0..hb).map(Unit::inserted).collect(),
             row_moved_flags: vec![false; hb],
             row_is_header: vec![false; hb],
@@ -204,6 +449,7 @@ pub fn align_tables(
             col_moved_flags: vec![false; wa],
             col_renamed_flags: vec![false; wa],
             col_ignored_flags: vec![false; wa],
+            col_key_flags: vec![false; wa],
             row_units_follow: (0..ha).map(Unit::deleted).collect(),
             row_moved_flags: vec![false; ha],
             row_is_header: vec![false; ha],
@@ -219,7 +465,18 @@ pub fn align_tables(
     let hdr_len = hdr_row_units.len();
 
     // Stages 2b, 3, 4: Data row alignment & unified ordering
-    let (data_row_units, data_row_moved) = align_data_rows(left, right, &hdr, &col_align, options);
+    let (data_row_units, data_row_moved, used_key_cols) =
+        align_data_rows(left, right, &hdr, &col_align, options);
+
+    let key_pair_set: FxHashSet<(usize, usize)> = used_key_cols.into_iter().collect();
+    let col_key_flags: Vec<bool> = col_align
+        .units_follow
+        .iter()
+        .map(|u| match (u.left, u.right) {
+            (Some(ca), Some(cb)) => key_pair_set.contains(&(ca, cb)),
+            _ => false,
+        })
+        .collect();
 
     let total_rows = hdr_len.saturating_add(data_row_units.len());
     let mut row_units_follow = Vec::with_capacity(total_rows);
@@ -246,6 +503,7 @@ pub fn align_tables(
         col_moved_flags: col_align.moved_flags,
         col_renamed_flags: col_align.renamed_flags,
         col_ignored_flags: col_align.ignored_flags,
+        col_key_flags,
         row_units_follow,
         row_moved_flags,
         row_is_header,
@@ -405,9 +663,10 @@ fn detect_headers(
             }
         }
         HeaderMode::Auto { meta_prefix } => {
+            const AUTO_HEADER_SCAN_ROWS: usize = 12;
             let meta_pfx = meta_prefix.as_deref().filter(|s| !s.is_empty());
-            let scan_a = 5usize.min(ha);
-            let scan_b = 5usize.min(hb);
+            let scan_a = AUTO_HEADER_SCAN_ROWS.min(ha);
+            let scan_b = AUTO_HEADER_SCAN_ROWS.min(hb);
             if scan_a == 0 || scan_b == 0 {
                 return HeaderDetection {
                     key_row_left: None,
@@ -417,12 +676,25 @@ fn detect_headers(
                 };
             }
 
+            let wa = left.width();
+            let wb = right.width();
             let profiles_a: Vec<RowHeaderProfile> = (0..scan_a)
                 .map(|ra| build_row_profile(left, ra, meta_pfx, options))
                 .collect();
             let profiles_b: Vec<RowHeaderProfile> = (0..scan_b)
                 .map(|rb| build_row_profile(right, rb, meta_pfx, options))
                 .collect();
+
+            let is_preamble_banner = |p: &RowHeaderProfile, width: usize| -> bool {
+                p.populated == 0 || (width >= 2 && p.populated == 1 && !p.starts_with_meta)
+            };
+
+            let first_hdr_a = profiles_a
+                .iter()
+                .position(|p| !is_preamble_banner(p, wa) && !p.has_numeric && p.populated > 0);
+            let first_hdr_b = profiles_b
+                .iter()
+                .position(|p| !is_preamble_banner(p, wb) && !p.has_numeric && p.populated > 0);
 
             #[derive(Debug, Clone, Copy)]
             struct PairMetrics {
@@ -470,44 +742,68 @@ fn detect_headers(
                 }
             }
 
-            // Check if (0, 0) should be preferred directly (anti-trap for renamed/duplicated headers
-            // or Luban `##var` rows followed by `##type` rows with repeated type names).
-            let chosen_pair: Option<(usize, usize)> = if let (Some(p0_a), Some(p0_b), Some(c00)) = (
-                profiles_a.first(),
-                profiles_b.first(),
-                candidates.iter().find(|c| c.ra == 0 && c.rb == 0),
-            ) {
-                let min_w = left.width().min(right.width());
-                let half_pop = min_w.saturating_add(1) / 2;
-                let not_single_cell_banner = if min_w <= 1 {
-                    p0_a.populated >= 1 && p0_b.populated >= 1
-                } else {
-                    p0_a.populated >= 2
-                        && p0_b.populated >= 2
-                        && p0_a.populated >= half_pop
-                        && p0_b.populated >= half_pop
-                };
-                let later_strictly_better_no_num = candidates.iter().any(|c| {
-                    (c.ra > 0 || c.rb > 0)
-                        && !c.has_numeric
-                        && c.matched_non_numeric > c00.matched_non_numeric
-                });
+            let chosen_pair: Option<(usize, usize)> =
+                if let (Some(fa), Some(fb)) = (first_hdr_a, first_hdr_b) {
+                    let pa_f = &profiles_a[fa];
+                    let pb_f = &profiles_b[fb];
+                    let cand_ff = candidates.iter().find(|c| c.ra == fa && c.rb == fb);
 
-                let meta_row0_match = (p0_a.starts_with_meta || p0_b.starts_with_meta)
-                    && c00.matched_non_numeric >= 1;
-                let clean_row0_header = c00.matched_non_numeric >= 1
-                    && !c00.has_numeric
-                    && (not_single_cell_banner || !later_strictly_better_no_num);
+                    let prefer_first_pair = cand_ff.is_some_and(|cff| {
+                        let meta_match = (pa_f.starts_with_meta || pb_f.starts_with_meta)
+                            && cff.matched_non_numeric >= 1;
+                        let wider_later_exists = candidates.iter().any(|c| {
+                            (c.ra > fa || c.rb > fb)
+                                && !c.has_numeric
+                                && c.matched_non_numeric > cff.matched_non_numeric
+                                && (profiles_a[c.ra].populated > pa_f.populated
+                                    || profiles_b[c.rb].populated > pb_f.populated)
+                        });
+                        let clean_first_header =
+                            cff.matched_non_numeric >= 1 && !cff.has_numeric && !wider_later_exists;
+                        meta_match || clean_first_header
+                    });
 
-                if meta_row0_match || clean_row0_header {
-                    Some((0, 0))
+                    if prefer_first_pair {
+                        Some((fa, fb))
+                    } else {
+                        candidates
+                            .iter()
+                            .filter(|c| {
+                                if c.matched_non_numeric == 0 {
+                                    return false;
+                                }
+                                // Guard against identical textual data rows `(ra > fa && rb > fb)`
+                                // masquerading as headers when both sides already have full-width
+                                // non-numeric header rows at `(fa, fb)` whose column names were all renamed.
+                                if c.ra > fa
+                                    && c.rb > fb
+                                    && profiles_a[c.ra].populated <= pa_f.populated
+                                    && profiles_b[c.rb].populated <= pb_f.populated
+                                {
+                                    return false;
+                                }
+                                true
+                            })
+                            .max_by_key(|c| {
+                                (
+                                    !c.has_numeric,
+                                    c.matched_non_numeric,
+                                    c.ct,
+                                    c.dup_matches,
+                                    Reverse(c.ra + c.rb),
+                                    Reverse(c.ra),
+                                    Reverse(c.rb),
+                                )
+                            })
+                            .map(|c| (c.ra, c.rb))
+                            .or(Some((fa, fb)))
+                    }
                 } else {
                     candidates
                         .iter()
-                        .filter(|c| c.matched_non_numeric >= 1)
+                        .filter(|c| c.matched_non_numeric >= 1 && !c.has_numeric)
                         .max_by_key(|c| {
                             (
-                                !c.has_numeric,
                                 c.matched_non_numeric,
                                 c.ct,
                                 c.dup_matches,
@@ -517,10 +813,7 @@ fn detect_headers(
                             )
                         })
                         .map(|c| (c.ra, c.rb))
-                }
-            } else {
-                None
-            };
+                };
 
             if let Some((ra_best, rb_best)) = chosen_pair {
                 let ha_hdr = extend_meta_frozen_rows(left, ra_best, ha, meta_pfx);
@@ -532,31 +825,11 @@ fn detect_headers(
                     frozen_rows_right: hb_hdr,
                 }
             } else {
-                // No non-numeric header name matched across the top 5 rows.
-                // Fallback to SingleRow(0) if row 0 on both sides consists of non-numeric text
-                // (e.g., all columns were renamed), or None if row 0 contains pure numeric data.
-                let row0_textual = match (profiles_a.first(), profiles_b.first()) {
-                    (Some(pa), Some(pb)) => {
-                        pa.populated > 0 && pb.populated > 0 && !pa.has_numeric && !pb.has_numeric
-                    }
-                    _ => false,
-                };
-                if row0_textual {
-                    let ha_hdr = extend_meta_frozen_rows(left, 0, ha, meta_pfx);
-                    let hb_hdr = extend_meta_frozen_rows(right, 0, hb, meta_pfx);
-                    HeaderDetection {
-                        key_row_left: Some(0),
-                        key_row_right: Some(0),
-                        frozen_rows_left: ha_hdr,
-                        frozen_rows_right: hb_hdr,
-                    }
-                } else {
-                    HeaderDetection {
-                        key_row_left: None,
-                        key_row_right: None,
-                        frozen_rows_left: 0,
-                        frozen_rows_right: 0,
-                    }
+                HeaderDetection {
+                    key_row_left: None,
+                    key_row_right: None,
+                    frozen_rows_left: 0,
+                    frozen_rows_right: 0,
                 }
             }
         }
@@ -584,29 +857,33 @@ struct ColumnDataRange<'a> {
 /// and column `cb` of `right` over their respective data regions.
 fn column_data_overlap_ratio(ctx: &ColumnDataRange<'_>, ca: usize, cb: usize) -> f64 {
     let mut non_empty_a = 0usize;
-    let mut multiset_a: FxHashMap<String, usize> = FxHashMap::default();
+    let mut multiset_a: FxHashMap<String, Vec<&str>> = FxHashMap::default();
 
     for ra in ctx.ha_hdr..ctx.ha {
         let raw = ctx.left.cell(ca, ra).unwrap_or("");
         let norm = normalize_cell(raw, ctx.options.ignore_whitespace, ctx.options.ignore_case);
         if !norm.trim().is_empty() {
             non_empty_a += 1;
-            *multiset_a.entry(norm.into_owned()).or_insert(0) += 1;
+            multiset_a.entry(norm.into_owned()).or_default().push(raw);
         }
     }
 
     let mut non_empty_b = 0usize;
     let mut multiset_overlap = 0usize;
+    let mut unmatched_b: Vec<&str> = Vec::new();
     for rb in ctx.hb_hdr..ctx.hb {
         let raw = ctx.right.cell(cb, rb).unwrap_or("");
         let norm = normalize_cell(raw, ctx.options.ignore_whitespace, ctx.options.ignore_case);
         if !norm.trim().is_empty() {
             non_empty_b += 1;
-            if let Some(cnt) = multiset_a.get_mut(norm.as_ref()) {
-                if *cnt > 0 {
-                    *cnt -= 1;
+            if let Some(vec_a) = multiset_a.get_mut(norm.as_ref()) {
+                if vec_a.pop().is_some() {
                     multiset_overlap += 1;
+                    continue;
                 }
+            }
+            if ctx.options.ignore_epsilon.is_some() {
+                unmatched_b.push(raw);
             }
         }
     }
@@ -614,6 +891,55 @@ fn column_data_overlap_ratio(ctx: &ColumnDataRange<'_>, ca: usize, cb: usize) ->
     let max_non_empty = non_empty_a.max(non_empty_b);
     if max_non_empty == 0 {
         return 0.0_f64;
+    }
+
+    if let Some(eps) = ctx
+        .options
+        .ignore_epsilon
+        .filter(|e| !e.is_nan() && *e >= 0.0)
+    {
+        if !unmatched_b.is_empty() {
+            let mut nums_a: Vec<(f64, &str)> = multiset_a
+                .values()
+                .flat_map(|v| v.iter().copied())
+                .filter_map(|s| {
+                    s.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .map(|f| (f, s))
+                })
+                .collect();
+            let mut nums_b: Vec<(f64, &str)> = unmatched_b
+                .into_iter()
+                .filter_map(|s| {
+                    s.trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .map(|f| (f, s))
+                })
+                .collect();
+
+            nums_a.sort_by(|a, b| a.0.total_cmp(&b.0));
+            nums_b.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            while ia < nums_a.len() && ib < nums_b.len() {
+                let (fa, sa) = nums_a[ia];
+                let (fb, sb) = nums_b[ib];
+                if numbers_within_epsilon(sa, sb, eps) {
+                    multiset_overlap += 1;
+                    ia += 1;
+                    ib += 1;
+                } else if fa < fb {
+                    ia += 1;
+                } else {
+                    ib += 1;
+                }
+            }
+        }
     }
 
     let common_rows = ctx
@@ -1162,7 +1488,7 @@ fn align_data_rows(
     hdr: &HeaderDetection,
     col_align: &ColumnAlignment,
     options: &CompareOptions,
-) -> (Vec<Unit>, Vec<bool>) {
+) -> (Vec<Unit>, Vec<bool>, Vec<(usize, usize)>) {
     let ha = left.height();
     let hb = right.height();
     let ha_hdr = hdr.frozen_rows_left.min(ha);
@@ -1172,25 +1498,28 @@ fn align_data_rows(
     let data_b = hb.saturating_sub(hb_hdr);
 
     if data_a == 0 && data_b == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     if data_a == 0 {
         let units: Vec<Unit> = (hb_hdr..hb).map(Unit::inserted).collect();
         let flags = vec![false; units.len()];
-        return (units, flags);
+        return (units, flags, Vec::new());
     }
     if data_b == 0 {
         let units: Vec<Unit> = (ha_hdr..ha).map(Unit::deleted).collect();
         let flags = vec![false; units.len()];
-        return (units, flags);
+        return (units, flags, Vec::new());
     }
 
     // Collect non-ignored paired columns `(ca, cb)`.
     let mut common_cols: Vec<(usize, usize)> = Vec::new();
+    let mut has_paired_ignored = false;
     for (idx, &unit) in col_align.units_follow.iter().enumerate() {
         let is_ignored = col_align.ignored_flags.get(idx).copied().unwrap_or(false);
-        if !is_ignored {
-            if let (Some(ca), Some(cb)) = (unit.left, unit.right) {
+        if let (Some(ca), Some(cb)) = (unit.left, unit.right) {
+            if is_ignored {
+                has_paired_ignored = true;
+            } else {
                 common_cols.push((ca, cb));
             }
         }
@@ -1200,12 +1529,38 @@ fn align_data_rows(
     let mut row_b_to_a: Vec<Option<usize>> = vec![None; hb];
     let mut pending_a = data_a;
     let mut pending_b = data_b;
+    let mut used_key_cols: Vec<(usize, usize)> = Vec::new();
 
-    if !common_cols.is_empty() {
+    if common_cols.is_empty() && has_paired_ignored {
+        // P1-03: All paired columns were explicitly ignored by the caller.
+        // Pair data rows 1-to-1 by relative position so identical-height tables report 0 changes.
+        let common_data = data_a.min(data_b);
+        for offset in 0..common_data {
+            let ra = ha_hdr + offset;
+            let rb = hb_hdr + offset;
+            if let (Some(sa), Some(sb)) = (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb)) {
+                *sa = Some(rb);
+                *sb = Some(ra);
+                pending_a = pending_a.saturating_sub(1);
+                pending_b = pending_b.saturating_sub(1);
+            }
+        }
+    } else if !common_cols.is_empty() {
         let left_dense = left.as_dense_cow();
         let right_dense = right.as_dense_cow();
 
+        let exact_identity_cols = !options.ignore_whitespace
+            && !options.ignore_case
+            && options.ignore_epsilon.is_none()
+            && left.width() == right.width()
+            && common_cols.len() == left.width()
+            && common_cols
+                .iter()
+                .enumerate()
+                .all(|(i, &(ca, cb))| ca == i && cb == i);
+
         // Stage 2: Multi-subset high-cardinality unique key indexing (or explicit `primary_keys`).
+        let mut ran_explicit_pk = false;
         if !options.primary_keys.is_empty() {
             let pk_set: FxHashSet<String> = options
                 .primary_keys
@@ -1216,7 +1571,13 @@ fn align_data_rows(
                 .collect();
 
             let mut pk_cols: Vec<(usize, usize)> = Vec::new();
-            for &(ca, cb) in &common_cols {
+            for (idx, &unit) in col_align.units_follow.iter().enumerate() {
+                if col_align.ignored_flags.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some((ca, cb)) = unit.left.zip(unit.right) else {
+                    continue;
+                };
                 let match_left = hdr.key_row_left.is_some_and(|kr_a| {
                     let raw = left.cell(ca, kr_a).unwrap_or("");
                     let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
@@ -1227,12 +1588,15 @@ fn align_data_rows(
                     let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
                     pk_set.contains(norm.as_ref())
                 });
-                if match_left || match_right {
+                let is_renamed = col_align.renamed_flags.get(idx).copied().unwrap_or(false);
+                if (match_left && match_right) || (is_renamed && (match_left || match_right)) {
                     pk_cols.push((ca, cb));
                 }
             }
 
             if !pk_cols.is_empty() {
+                ran_explicit_pk = true;
+                used_key_cols = pk_cols.clone();
                 let pk_interned = InternedPair::new_without_row_hashes(
                     left, right, &pk_cols, ha_hdr, hb_hdr, options,
                 );
@@ -1253,7 +1617,9 @@ fn align_data_rows(
                     &mut pending_b,
                 );
             }
-        } else {
+        }
+
+        if !ran_explicit_pk {
             let cardinalities = compute_column_cardinalities(
                 left,
                 right,
@@ -1350,7 +1716,35 @@ fn align_data_rows(
                         index.populate(single_interned, &zero_sub, ha_hdr, ha, hb_hdr, hb);
                         let ratio = index.quality_ratio(ha, hb);
                         if ratio >= 0.1_f64 && (accepted_index_count > 0 || mask < top - 1) {
+                            if mask == top - 1 {
+                                link_verified_widest_unique_matches(
+                                    left,
+                                    right,
+                                    left_dense.as_ref(),
+                                    right_dense.as_ref(),
+                                    single_interned,
+                                    &index,
+                                    &zero_sub,
+                                    &common_cols,
+                                    common_cols.len() <= top_len,
+                                    exact_identity_cols,
+                                    ha_hdr,
+                                    ha,
+                                    hb_hdr,
+                                    hb,
+                                    options,
+                                    &mut row_a_to_b,
+                                    &mut row_b_to_a,
+                                    &mut pending_a,
+                                    &mut pending_b,
+                                );
+                            }
                             continue;
+                        }
+                        if used_key_cols.is_empty() {
+                            if let Some(&col_pair) = top_common_cols.get(single_bit) {
+                                used_key_cols.push(col_pair);
+                            }
                         }
                         accepted_index_count += 1;
                         link_unique_matches_from_index(
@@ -1381,7 +1775,37 @@ fn align_data_rows(
                     index.populate(top_interned, &subset, ha_hdr, ha, hb_hdr, hb);
                     let ratio = index.quality_ratio(ha, hb);
                     if ratio >= 0.1_f64 && (accepted_index_count > 0 || mask < top - 1) {
+                        if mask == top - 1 {
+                            link_verified_widest_unique_matches(
+                                left,
+                                right,
+                                left_dense.as_ref(),
+                                right_dense.as_ref(),
+                                top_interned,
+                                &index,
+                                &subset,
+                                &common_cols,
+                                common_cols.len() <= top_len,
+                                exact_identity_cols,
+                                ha_hdr,
+                                ha,
+                                hb_hdr,
+                                hb,
+                                options,
+                                &mut row_a_to_b,
+                                &mut row_b_to_a,
+                                &mut pending_a,
+                                &mut pending_b,
+                            );
+                        }
                         continue;
+                    }
+                    if used_key_cols.is_empty() {
+                        for &bit in &subset {
+                            if let Some(&col_pair) = top_common_cols.get(bit) {
+                                used_key_cols.push(col_pair);
+                            }
+                        }
                     }
                     accepted_index_count += 1;
 
@@ -1400,20 +1824,16 @@ fn align_data_rows(
                     );
                 }
             }
+
+            if used_key_cols.is_empty() {
+                if let Some(&first_top) = top_common_cols.first() {
+                    used_key_cols.push(first_top);
+                }
+            }
         }
 
-        // Stage 3: 4-pass forward/backward neighbor propagation.
+        // Stage 2.5 & Stage 3: Epsilon unique row pairing + 4-pass forward/backward neighbor propagation.
         if pending_a > 0 && pending_b > 0 {
-            let exact_identity_cols = !options.ignore_whitespace
-                && !options.ignore_case
-                && options.ignore_epsilon.is_none()
-                && left.width() == right.width()
-                && common_cols.len() == left.width()
-                && common_cols
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &(ca, cb))| ca == i && cb == i);
-
             let check_rows_eq = |ra: usize, rb: usize| -> bool {
                 rows_equal_direct(
                     left,
@@ -1428,28 +1848,142 @@ fn align_data_rows(
                 )
             };
 
-            // Pass 1: A forward
-            let mut expected_rb: Option<usize> = Some(hb_hdr);
-            for ra in ha_hdr..ha {
-                if let Some(rb2) = row_a_to_b.get(ra).copied().flatten() {
-                    expected_rb = rb2.checked_add(1);
-                } else if let Some(rb) = expected_rb {
-                    if rb >= hb_hdr
-                        && rb < hb
-                        && row_b_to_a.get(rb).copied().flatten().is_none()
-                        && check_rows_eq(ra, rb)
-                    {
-                        if let (Some(sa), Some(sb)) =
-                            (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
-                        {
-                            *sa = Some(rb);
-                            *sb = Some(ra);
-                            pending_a = pending_a.saturating_sub(1);
-                            pending_b = pending_b.saturating_sub(1);
+            // Stage 2.5 (P1-04): When numeric `ignore_epsilon` is active, pair remaining non-blank rows
+            // that have a unique 1-to-1 epsilon match across `left` and `right` even when reordered.
+            if options.ignore_epsilon.is_some() && pending_a.saturating_mul(pending_b) <= 250_000 {
+                let rem_a: Vec<usize> = (ha_hdr..ha)
+                    .filter(|&ra| {
+                        row_a_to_b.get(ra).copied().flatten().is_none()
+                            && row_has_non_empty_common_cell(
+                                left,
+                                left_dense.as_ref(),
+                                &common_cols,
+                                ra,
+                                false,
+                                options,
+                            )
+                    })
+                    .collect();
+                let rem_b: Vec<usize> = (hb_hdr..hb)
+                    .filter(|&rb| {
+                        row_b_to_a.get(rb).copied().flatten().is_none()
+                            && row_has_non_empty_common_cell(
+                                right,
+                                right_dense.as_ref(),
+                                &common_cols,
+                                rb,
+                                true,
+                                options,
+                            )
+                    })
+                    .collect();
+
+                if !rem_a.is_empty() && !rem_b.is_empty() {
+                    if !options.ordered {
+                        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(rem_a.len());
+                        for &ra in &rem_a {
+                            let mut neighbors = Vec::new();
+                            for (ib, &rb) in rem_b.iter().enumerate() {
+                                if check_rows_eq(ra, rb) {
+                                    neighbors.push(ib);
+                                }
+                            }
+                            adj.push(neighbors);
                         }
-                        expected_rb = rb.checked_add(1);
+
+                        let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
+                        let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
+                        let mut stamp = 0usize;
+                        let mut step_budget = 2_000_000usize;
+
+                        for ia in 0..rem_a.len() {
+                            if adj[ia].is_empty() || step_budget == 0 {
+                                continue;
+                            }
+                            stamp = stamp.saturating_add(1);
+                            let _ = kuhn_augment_dfs(
+                                ia,
+                                &adj,
+                                &mut match_b,
+                                &mut visited_b,
+                                stamp,
+                                &mut step_budget,
+                            );
+                        }
+
+                        for (ib, maybe_ia) in match_b.into_iter().enumerate() {
+                            if let Some(ia) = maybe_ia {
+                                let ra = rem_a[ia];
+                                let rb = rem_b[ib];
+                                if let (Some(sa), Some(sb)) =
+                                    (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                                {
+                                    *sa = Some(rb);
+                                    *sb = Some(ra);
+                                    pending_a = pending_a.saturating_sub(1);
+                                    pending_b = pending_b.saturating_sub(1);
+                                }
+                            }
+                        }
                     } else {
-                        expected_rb = None;
+                        let mut deg_a = vec![0u32; rem_a.len()];
+                        let mut first_b_for_a = vec![0usize; rem_a.len()];
+                        let mut deg_b = vec![0u32; rem_b.len()];
+
+                        for (ia, &ra) in rem_a.iter().enumerate() {
+                            for (ib, &rb) in rem_b.iter().enumerate() {
+                                if check_rows_eq(ra, rb) {
+                                    deg_a[ia] = deg_a[ia].saturating_add(1);
+                                    first_b_for_a[ia] = ib;
+                                    deg_b[ib] = deg_b[ib].saturating_add(1);
+                                }
+                            }
+                        }
+
+                        for (ia, &ra) in rem_a.iter().enumerate() {
+                            if deg_a[ia] == 1 {
+                                let ib = first_b_for_a[ia];
+                                if deg_b[ib] == 1 {
+                                    let rb = rem_b[ib];
+                                    if let (Some(sa), Some(sb)) =
+                                        (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                                    {
+                                        *sa = Some(rb);
+                                        *sb = Some(ra);
+                                        pending_a = pending_a.saturating_sub(1);
+                                        pending_b = pending_b.saturating_sub(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass 1: A forward
+            if pending_a > 0 && pending_b > 0 {
+                let mut expected_rb: Option<usize> = Some(hb_hdr);
+                for ra in ha_hdr..ha {
+                    if let Some(rb2) = row_a_to_b.get(ra).copied().flatten() {
+                        expected_rb = rb2.checked_add(1);
+                    } else if let Some(rb) = expected_rb {
+                        if rb >= hb_hdr
+                            && rb < hb
+                            && row_b_to_a.get(rb).copied().flatten().is_none()
+                            && check_rows_eq(ra, rb)
+                        {
+                            if let (Some(sa), Some(sb)) =
+                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                            {
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                pending_a = pending_a.saturating_sub(1);
+                                pending_b = pending_b.saturating_sub(1);
+                            }
+                            expected_rb = rb.checked_add(1);
+                        } else {
+                            expected_rb = None;
+                        }
                     }
                 }
             }
@@ -1599,32 +2133,62 @@ fn align_data_rows(
                     }
                 }
 
-                // If numeric epsilon tolerance is active, check remaining rows whose exact string hashes differed.
+                // P1-04: Deterministic maximum bipartite matching (Kuhn's augmenting path algorithm)
+                // when numeric epsilon tolerance creates overlapping candidate intervals.
                 if options.ignore_epsilon.is_some()
                     && pending_a > 0
                     && pending_b > 0
-                    && pending_a.saturating_mul(pending_b) <= 1_000_000
+                    && pending_a.saturating_mul(pending_b) <= 250_000
                 {
-                    for ra in ha_hdr..ha {
-                        if pending_a == 0 || pending_b == 0 {
-                            break;
+                    let rem_a: Vec<usize> = (ha_hdr..ha)
+                        .filter(|&ra| row_a_to_b.get(ra).copied().flatten().is_none())
+                        .collect();
+                    let rem_b: Vec<usize> = (hb_hdr..hb)
+                        .filter(|&rb| row_b_to_a.get(rb).copied().flatten().is_none())
+                        .collect();
+
+                    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(rem_a.len());
+                    for &ra in &rem_a {
+                        let mut neighbors = Vec::new();
+                        for (ib, &rb) in rem_b.iter().enumerate() {
+                            if check_rows_eq(ra, rb) {
+                                neighbors.push(ib);
+                            }
                         }
-                        if row_a_to_b.get(ra).copied().flatten().is_some() {
+                        adj.push(neighbors);
+                    }
+
+                    let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
+                    let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
+                    let mut stamp = 0usize;
+                    let mut step_budget = 2_000_000usize;
+
+                    for ia in 0..rem_a.len() {
+                        if adj[ia].is_empty() || step_budget == 0 {
                             continue;
                         }
-                        for rb in hb_hdr..hb {
-                            if row_b_to_a.get(rb).copied().flatten().is_none()
-                                && check_rows_eq(ra, rb)
+                        stamp = stamp.saturating_add(1);
+                        let _ = kuhn_augment_dfs(
+                            ia,
+                            &adj,
+                            &mut match_b,
+                            &mut visited_b,
+                            stamp,
+                            &mut step_budget,
+                        );
+                    }
+
+                    for (ib, maybe_ia) in match_b.into_iter().enumerate() {
+                        if let Some(ia) = maybe_ia {
+                            let ra = rem_a[ia];
+                            let rb = rem_b[ib];
+                            if let (Some(sa), Some(sb)) =
+                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
                             {
-                                if let (Some(sa), Some(sb)) =
-                                    (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
-                                {
-                                    *sa = Some(rb);
-                                    *sb = Some(ra);
-                                    pending_a = pending_a.saturating_sub(1);
-                                    pending_b = pending_b.saturating_sub(1);
-                                }
-                                break;
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                pending_a = pending_a.saturating_sub(1);
+                                pending_b = pending_b.saturating_sub(1);
                             }
                         }
                     }
@@ -1666,7 +2230,134 @@ fn align_data_rows(
         }
     }
 
-    stationary_barrier_merge(&remotes, &locals)
+    let (units, flags) = stationary_barrier_merge(&remotes, &locals);
+    (units, flags, used_key_cols)
+}
+
+fn kuhn_augment_dfs(
+    ia: usize,
+    adj: &[Vec<usize>],
+    match_b: &mut [Option<usize>],
+    visited_b: &mut [usize],
+    stamp: usize,
+    step_budget: &mut usize,
+) -> bool {
+    if *step_budget == 0 {
+        return false;
+    }
+    *step_budget -= 1;
+    let Some(neighbors) = adj.get(ia) else {
+        return false;
+    };
+    for &ib in neighbors {
+        if visited_b.get(ib).copied() == Some(stamp) {
+            continue;
+        }
+        if let Some(v) = visited_b.get_mut(ib) {
+            *v = stamp;
+        }
+        let can_take = match match_b.get(ib).copied().flatten() {
+            None => true,
+            Some(prev_ia) => kuhn_augment_dfs(prev_ia, adj, match_b, visited_b, stamp, step_budget),
+        };
+        if can_take {
+            if let Some(slot) = match_b.get_mut(ib) {
+                *slot = Some(ia);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn row_has_non_empty_common_cell(
+    table: &dyn TableView,
+    dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    row: usize,
+    is_right: bool,
+    options: &CompareOptions,
+) -> bool {
+    for &(ca, cb) in common_cols {
+        let col = if is_right { cb } else { ca };
+        let raw = match dense {
+            Some(d) => d.cell(col, row).unwrap_or(""),
+            None => table.cell(col, row).unwrap_or(""),
+        };
+        if !normalize_cell(raw, options.ignore_whitespace, options.ignore_case)
+            .trim()
+            .is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_verified_widest_unique_matches(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    interned: &InternedPair,
+    index: &IndexPair,
+    subset: &[usize],
+    common_cols: &[(usize, usize)],
+    covers_all_common_cols: bool,
+    exact_identity_cols: bool,
+    ha_hdr: usize,
+    ha: usize,
+    hb_hdr: usize,
+    hb: usize,
+    options: &CompareOptions,
+    row_a_to_b: &mut [Option<usize>],
+    row_b_to_a: &mut [Option<usize>],
+    pending_a: &mut usize,
+    pending_b: &mut usize,
+) {
+    for ra in ha_hdr..ha {
+        if row_a_to_b.get(ra).copied().flatten().is_some() {
+            continue;
+        }
+        let key = IndexPair::extract_key_left(interned, subset, ra);
+        if !IndexPair::is_key_non_empty(&key) {
+            continue;
+        }
+        if let Some(spot) = index.query(&key) {
+            if spot.count_a == 1 && spot.count_b == 1 {
+                let rb = spot.first_b as usize;
+                if rb >= hb_hdr
+                    && rb < hb
+                    && row_b_to_a.get(rb).copied().flatten().is_none()
+                    && (covers_all_common_cols
+                        || rows_equal_direct(
+                            left,
+                            right,
+                            left_dense,
+                            right_dense,
+                            common_cols,
+                            exact_identity_cols,
+                            ra,
+                            rb,
+                            options,
+                        ))
+                {
+                    if let (Some(slot_a), Some(slot_b)) =
+                        (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                    {
+                        *slot_a = Some(rb);
+                        *slot_b = Some(ra);
+                        *pending_a = pending_a.saturating_sub(1);
+                        *pending_b = pending_b.saturating_sub(1);
+                        if *pending_a == 0 || *pending_b == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

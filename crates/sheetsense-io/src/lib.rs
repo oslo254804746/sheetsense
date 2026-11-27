@@ -9,12 +9,17 @@ pub mod error;
 pub mod excel_io;
 
 pub use csv_io::{
-    read_csv_bytes, read_csv_bytes_with_options, read_csv_file, read_csv_str, read_tsv_bytes,
-    sniff_delimiter, write_csv_string, CsvReadOptions,
+    read_csv_bytes, read_csv_bytes_with_options, read_csv_file, read_csv_file_with_options,
+    read_csv_str, read_tsv_bytes, sniff_delimiter, write_csv_string, CsvReadOptions,
 };
-pub use encoding::{decode_bytes, DetectedEncoding};
+pub use encoding::{
+    decode_bytes, decode_bytes_checked, decode_bytes_with_encoding, DecodeOutcome,
+    DetectedEncoding, TextEncoding,
+};
 pub use error::IoError;
 pub use excel_io::{
-    is_excel_extension, normalize_excel_cell, read_excel_bytes, read_excel_file,
-    read_excel_sheet_bytes, WorkbookData, WorkbookSheet,
+    is_excel_extension, normalize_excel_cell, read_excel_bytes, read_excel_bytes_with_options,
+    read_excel_file, read_excel_file_with_options, read_excel_sheet_bytes,
+    read_excel_sheet_bytes_with_options, read_excel_sheet_file, read_excel_sheet_file_with_options,
+    ExcelReadOptions, WorkbookData, WorkbookSheet, DEFAULT_MAX_WORKBOOK_CELLS,
 };

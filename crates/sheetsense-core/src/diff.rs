@@ -208,6 +208,9 @@ pub struct ColumnDiff {
     pub is_moved: bool,
     /// Whether this column was excluded from cell comparison via `options.ignored_columns`.
     pub is_ignored: bool,
+    /// Whether this column served as an explicit or primary heuristic key identifier.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_key: bool,
     /// Column header name in the left (old) table, if a left header key row exists.
     pub old_name: Option<String>,
     /// Column header name in the right (new) table, if a right header key row exists.
@@ -254,7 +257,6 @@ pub enum CellDiff {
     Modified {
         /// Cell value in the left (old) table.
         old: String,
-        /// Cell value in the right (new) table.
         new: String,
     },
     /// Cell belongs to an inserted row or inserted column (present only in the right table).
@@ -321,9 +323,9 @@ impl RowDiff {
 pub struct StructuredDiff {
     /// Aggregate summary statistics.
     pub summary: DiffSummary,
-    /// Unified column descriptors in `FollowTarget` order.
+    /// Unified column descriptors ordered under the active `CompareOptions::move_strategy`.
     pub columns: Vec<ColumnDiff>,
-    /// Unified row diffs (frozen header rows followed by data rows) in `FollowTarget` order.
+    /// Unified row diffs (frozen header rows followed by data rows).
     pub rows: Vec<RowDiff>,
     /// Unified row index in `rows` corresponding to the primary column-name header row, if any.
     pub key_row_index: Option<usize>,
@@ -355,6 +357,163 @@ pub struct CompareOutput {
     pub side_by_side: SideBySideGrid,
 }
 
+struct ProjectedAstUnits<'a> {
+    col_units: std::borrow::Cow<'a, [Unit]>,
+    col_moved: std::borrow::Cow<'a, [bool]>,
+    col_renamed: std::borrow::Cow<'a, [bool]>,
+    col_ignored: std::borrow::Cow<'a, [bool]>,
+    col_key: std::borrow::Cow<'a, [bool]>,
+    row_units: std::borrow::Cow<'a, [Unit]>,
+    row_moved: std::borrow::Cow<'a, [bool]>,
+    row_is_header: std::borrow::Cow<'a, [bool]>,
+}
+
+fn project_ast_units<'a>(
+    alignment: &'a AlignmentResult,
+    options: &CompareOptions,
+) -> ProjectedAstUnits<'a> {
+    if !options.ordered || options.move_strategy == MoveDisplayStrategy::FollowTarget {
+        return ProjectedAstUnits {
+            col_units: std::borrow::Cow::Borrowed(&alignment.col_units_follow),
+            col_moved: std::borrow::Cow::Borrowed(&alignment.col_moved_flags),
+            col_renamed: std::borrow::Cow::Borrowed(&alignment.col_renamed_flags),
+            col_ignored: std::borrow::Cow::Borrowed(&alignment.col_ignored_flags),
+            col_key: std::borrow::Cow::Borrowed(&alignment.col_key_flags),
+            row_units: std::borrow::Cow::Borrowed(&alignment.row_units_follow),
+            row_moved: std::borrow::Cow::Borrowed(&alignment.row_moved_flags),
+            row_is_header: std::borrow::Cow::Borrowed(&alignment.row_is_header),
+        };
+    }
+
+    let (col_units, col_moved) = units_for_strategy(
+        &alignment.col_units_follow,
+        &alignment.col_moved_flags,
+        MoveDisplayStrategy::SplitDeleteInsert,
+    );
+
+    let mut paired_meta: rustc_hash::FxHashMap<(usize, usize), (bool, bool, bool)> =
+        rustc_hash::FxHashMap::default();
+    for (idx, &u) in alignment.col_units_follow.iter().enumerate() {
+        if let (Some(ca), Some(cb)) = (u.left, u.right) {
+            let ren = alignment
+                .col_renamed_flags
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            let ign = alignment
+                .col_ignored_flags
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            let key = alignment.col_key_flags.get(idx).copied().unwrap_or(false);
+            paired_meta.insert((ca, cb), (ren, ign, key));
+        }
+    }
+
+    let mut col_renamed = Vec::with_capacity(col_units.len());
+    let mut col_ignored = Vec::with_capacity(col_units.len());
+    let mut col_key = Vec::with_capacity(col_units.len());
+    for &u in &col_units {
+        if let Some((ca, cb)) = u.left.zip(u.right) {
+            let (ren, ign, key) = paired_meta
+                .get(&(ca, cb))
+                .copied()
+                .unwrap_or((false, false, false));
+            col_renamed.push(ren);
+            col_ignored.push(ign);
+            col_key.push(key);
+        } else {
+            col_renamed.push(false);
+            col_ignored.push(false);
+            col_key.push(false);
+        }
+    }
+
+    let (row_units, row_moved, row_is_header) =
+        project_rows_for_strategy(alignment, MoveDisplayStrategy::SplitDeleteInsert);
+
+    ProjectedAstUnits {
+        col_units: std::borrow::Cow::Owned(col_units),
+        col_moved: std::borrow::Cow::Owned(col_moved),
+        col_renamed: std::borrow::Cow::Owned(col_renamed),
+        col_ignored: std::borrow::Cow::Owned(col_ignored),
+        col_key: std::borrow::Cow::Owned(col_key),
+        row_units: std::borrow::Cow::Owned(row_units),
+        row_moved: std::borrow::Cow::Owned(row_moved),
+        row_is_header: std::borrow::Cow::Owned(row_is_header),
+    }
+}
+
+fn project_rows_for_strategy(
+    alignment: &AlignmentResult,
+    strategy: MoveDisplayStrategy,
+) -> (Vec<Unit>, Vec<bool>, Vec<bool>) {
+    let hdr_prefix_len = alignment
+        .row_is_header
+        .iter()
+        .take_while(|&&h| h)
+        .count()
+        .min(alignment.row_units_follow.len());
+    let non_contiguous_headers = alignment
+        .row_is_header
+        .get(hdr_prefix_len..)
+        .is_some_and(|rest| rest.iter().any(|&h| h));
+
+    if non_contiguous_headers {
+        let (ru, rm) = units_for_strategy(
+            &alignment.row_units_follow,
+            &alignment.row_moved_flags,
+            strategy,
+        );
+        let rh = match strategy {
+            MoveDisplayStrategy::FollowTarget => (0..ru.len())
+                .map(|i| alignment.row_is_header.get(i).copied().unwrap_or(false))
+                .collect(),
+            MoveDisplayStrategy::SplitDeleteInsert => ru
+                .iter()
+                .map(|u| {
+                    let l_hdr = u.left.is_some_and(|la| la < alignment.frozen_rows_left);
+                    let r_hdr = u.right.is_some_and(|rb| rb < alignment.frozen_rows_right);
+                    l_hdr || r_hdr
+                })
+                .collect(),
+        };
+        (ru, rm, rh)
+    } else {
+        let hdr_units = alignment
+            .row_units_follow
+            .get(..hdr_prefix_len)
+            .unwrap_or(&[]);
+        let data_units_in = alignment
+            .row_units_follow
+            .get(hdr_prefix_len..)
+            .unwrap_or(&[]);
+        let data_moved_in = alignment
+            .row_moved_flags
+            .get(hdr_prefix_len..)
+            .unwrap_or(&[]);
+
+        let (data_units, data_moved) = units_for_strategy(data_units_in, data_moved_in, strategy);
+
+        let total_r = hdr_units.len().saturating_add(data_units.len());
+        let mut ru = Vec::with_capacity(total_r);
+        let mut rm = Vec::with_capacity(total_r);
+        let mut rh = Vec::with_capacity(total_r);
+
+        for &u in hdr_units {
+            ru.push(u);
+            rm.push(false);
+            rh.push(true);
+        }
+        for (u, m) in data_units.into_iter().zip(data_moved) {
+            ru.push(u);
+            rm.push(m);
+            rh.push(false);
+        }
+        (ru, rm, rh)
+    }
+}
+
 /// Builds a `StructuredDiff` AST directly in memory from `left`, `right`, and `alignment`
 /// without any intermediate string serialization or delimiter splitting.
 pub fn build_structured_diff(
@@ -363,28 +522,18 @@ pub fn build_structured_diff(
     alignment: &AlignmentResult,
     options: &CompareOptions,
 ) -> StructuredDiff {
-    let num_cols = alignment.col_units_follow.len();
-    let num_rows = alignment.row_units_follow.len();
+    let proj = project_ast_units(alignment, options);
+    let num_cols = proj.col_units.len();
+    let num_rows = proj.row_units.len();
 
     let mut summary = DiffSummary::default();
     let mut columns = Vec::with_capacity(num_cols);
 
-    for (c_idx, &c_unit) in alignment.col_units_follow.iter().enumerate() {
-        let is_moved = alignment
-            .col_moved_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_renamed = alignment
-            .col_renamed_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_ignored = alignment
-            .col_ignored_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
+    for (c_idx, &c_unit) in proj.col_units.iter().enumerate() {
+        let is_moved = proj.col_moved.get(c_idx).copied().unwrap_or(false);
+        let is_renamed = proj.col_renamed.get(c_idx).copied().unwrap_or(false);
+        let is_ignored = proj.col_ignored.get(c_idx).copied().unwrap_or(false);
+        let is_key = proj.col_key.get(c_idx).copied().unwrap_or(false);
 
         let status = match (c_unit.left, c_unit.right) {
             (Some(_), Some(_)) => {
@@ -425,6 +574,7 @@ pub fn build_structured_diff(
             status,
             is_moved,
             is_ignored,
+            is_key,
             old_name,
             new_name,
         });
@@ -433,13 +583,9 @@ pub fn build_structured_diff(
     let mut key_row_index: Option<usize> = None;
     let mut rows = Vec::with_capacity(num_rows);
 
-    for (r_idx, &r_unit) in alignment.row_units_follow.iter().enumerate() {
-        let is_header = alignment.row_is_header.get(r_idx).copied().unwrap_or(false);
-        let is_moved = alignment
-            .row_moved_flags
-            .get(r_idx)
-            .copied()
-            .unwrap_or(false);
+    for (r_idx, &r_unit) in proj.row_units.iter().enumerate() {
+        let is_header = proj.row_is_header.get(r_idx).copied().unwrap_or(false);
+        let is_moved = proj.row_moved.get(r_idx).copied().unwrap_or(false);
 
         if is_header
             && key_row_index.is_none()
@@ -554,73 +700,8 @@ pub fn build_side_by_side_grid(
         options.move_strategy,
     );
 
-    // Preserve the frozen header prefix at the top of the grid even when `SplitDeleteInsert` decomposes moved data rows.
-    let hdr_prefix_len = alignment
-        .row_is_header
-        .iter()
-        .take_while(|&&h| h)
-        .count()
-        .min(alignment.row_units_follow.len());
-    let non_contiguous_headers = alignment
-        .row_is_header
-        .get(hdr_prefix_len..)
-        .is_some_and(|rest| rest.iter().any(|&h| h));
-
-    let (row_units, row_moved, row_is_header): (Vec<Unit>, Vec<bool>, Vec<bool>) =
-        if non_contiguous_headers {
-            let (ru, rm) = units_for_strategy(
-                &alignment.row_units_follow,
-                &alignment.row_moved_flags,
-                options.move_strategy,
-            );
-            let rh = match options.move_strategy {
-                MoveDisplayStrategy::FollowTarget => (0..ru.len())
-                    .map(|i| alignment.row_is_header.get(i).copied().unwrap_or(false))
-                    .collect(),
-                MoveDisplayStrategy::SplitDeleteInsert => ru
-                    .iter()
-                    .map(|u| {
-                        let l_hdr = u.left.is_some_and(|la| la < alignment.frozen_rows_left);
-                        let r_hdr = u.right.is_some_and(|rb| rb < alignment.frozen_rows_right);
-                        l_hdr || r_hdr
-                    })
-                    .collect(),
-            };
-            (ru, rm, rh)
-        } else {
-            let hdr_units = alignment
-                .row_units_follow
-                .get(..hdr_prefix_len)
-                .unwrap_or(&[]);
-            let data_units_in = alignment
-                .row_units_follow
-                .get(hdr_prefix_len..)
-                .unwrap_or(&[]);
-            let data_moved_in = alignment
-                .row_moved_flags
-                .get(hdr_prefix_len..)
-                .unwrap_or(&[]);
-
-            let (data_units, data_moved) =
-                units_for_strategy(data_units_in, data_moved_in, options.move_strategy);
-
-            let total_r = hdr_units.len().saturating_add(data_units.len());
-            let mut ru = Vec::with_capacity(total_r);
-            let mut rm = Vec::with_capacity(total_r);
-            let mut rh = Vec::with_capacity(total_r);
-
-            for &u in hdr_units {
-                ru.push(u);
-                rm.push(false);
-                rh.push(true);
-            }
-            for (u, m) in data_units.into_iter().zip(data_moved) {
-                ru.push(u);
-                rm.push(m);
-                rh.push(false);
-            }
-            (ru, rm, rh)
-        };
+    let (row_units, row_moved, row_is_header) =
+        project_rows_for_strategy(alignment, options.move_strategy);
 
     let width = col_units.len();
     let height = row_units.len();
@@ -804,29 +885,17 @@ pub fn compute_diff_summary(
     alignment: &AlignmentResult,
     options: &CompareOptions,
 ) -> DiffSummary {
+    let proj = project_ast_units(alignment, options);
     let mut summary = DiffSummary::default();
     let exact_mode =
         !options.ignore_whitespace && !options.ignore_case && options.ignore_epsilon.is_none();
 
-    let mut paired_cols: Vec<(usize, usize, bool)> =
-        Vec::with_capacity(alignment.col_units_follow.len());
+    let mut paired_cols: Vec<(usize, usize, bool)> = Vec::with_capacity(proj.col_units.len());
 
-    for (c_idx, &c_unit) in alignment.col_units_follow.iter().enumerate() {
-        let is_moved = alignment
-            .col_moved_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_renamed = alignment
-            .col_renamed_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_ignored = alignment
-            .col_ignored_flags
-            .get(c_idx)
-            .copied()
-            .unwrap_or(false);
+    for (c_idx, &c_unit) in proj.col_units.iter().enumerate() {
+        let is_moved = proj.col_moved.get(c_idx).copied().unwrap_or(false);
+        let is_renamed = proj.col_renamed.get(c_idx).copied().unwrap_or(false);
+        let is_ignored = proj.col_ignored.get(c_idx).copied().unwrap_or(false);
 
         match (c_unit.left, c_unit.right) {
             (Some(ca), Some(cb)) => {
@@ -858,13 +927,9 @@ pub fn compute_diff_summary(
             .enumerate()
             .all(|(i, &(ca, cb, ig))| ca == i && cb == i && !ig);
 
-    for (r_idx, &r_unit) in alignment.row_units_follow.iter().enumerate() {
-        let is_header = alignment.row_is_header.get(r_idx).copied().unwrap_or(false);
-        let is_moved = alignment
-            .row_moved_flags
-            .get(r_idx)
-            .copied()
-            .unwrap_or(false);
+    for (r_idx, &r_unit) in proj.row_units.iter().enumerate() {
+        let is_header = proj.row_is_header.get(r_idx).copied().unwrap_or(false);
+        let is_moved = proj.row_moved.get(r_idx).copied().unwrap_or(false);
 
         match (r_unit.left, r_unit.right) {
             (Some(ra), Some(rb)) => {

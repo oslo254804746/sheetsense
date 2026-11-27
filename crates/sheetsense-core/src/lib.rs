@@ -11,7 +11,10 @@ pub mod mover;
 pub mod options;
 pub mod table;
 
-pub use align::{align_tables, stationary_barrier_merge, units_for_strategy, AlignmentResult};
+pub use align::{
+    align_tables, stationary_barrier_merge, units_for_strategy, validate_options_for_tables,
+    AlignmentResult, ConfigError,
+};
 pub use diff::{
     build_side_by_side_grid, build_structured_diff, compare_tables, compute_diff_summary, CellDiff,
     ColumnDiff, ColumnStatus, CompareOutput, DiffOp, DiffSummary, MoveRecord, RowDiff, RowKind,
@@ -21,5 +24,6 @@ pub use index::{IndexPair, KeyVec, RowSpot};
 pub use mover::{build_contiguous_blocks, detect_moved_pairs, Block};
 pub use options::{CompareOptions, HeaderMode, MoveDisplayStrategy, Unit};
 pub use table::{
-    cells_equal, normalize_cell, DenseTable, InternedPair, InternedTable, SymbolId, TableView,
+    cells_equal, normalize_cell, numbers_within_epsilon, DenseTable, InternedPair, InternedTable,
+    SymbolId, TableAllocationError, TableView, DEFAULT_MAX_TABLE_BYTES, DEFAULT_MAX_TABLE_CELLS,
 };

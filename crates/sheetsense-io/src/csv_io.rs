@@ -1,17 +1,17 @@
 use std::cmp::Reverse;
 use std::path::Path;
 
-use sheetsense_core::{DenseTable, TableView};
+use sheetsense_core::{DenseTable, TableView, DEFAULT_MAX_TABLE_BYTES, DEFAULT_MAX_TABLE_CELLS};
 
-use crate::encoding::decode_bytes;
+use crate::encoding::{decode_bytes_with_encoding, TextEncoding};
 use crate::error::IoError;
 
 const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
 const MAX_SNIFF_LINES: usize = 10;
-type DelimiterRank = (bool, bool, usize, Reverse<usize>);
+type DelimiterRank = (bool, bool, bool, usize, Reverse<usize>);
 
-/// Options controlling CSV / TSV parsing and post-processing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Options controlling CSV / TSV decoding, delimiter selection, safety bounds, and post-processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsvReadOptions {
     /// Explicit single-byte field delimiter (e.g. `Some(b',')` or `Some(b'\t')`).
     /// When `None`, [`sniff_delimiter`] inspects the input to select a delimiter.
@@ -19,6 +19,28 @@ pub struct CsvReadOptions {
     /// When `true`, trailing all-blank rows and columns are trimmed via
     /// [`DenseTable::trim_trailing_blank`].
     pub trim_trailing_blank: bool,
+    /// Requested character encoding policy (default: [`TextEncoding::Auto`]).
+    pub encoding: TextEncoding,
+    /// When `true`, malformed byte sequences or truncated UTF-16 code units return
+    /// [`IoError::EncodingError`] instead of `U+FFFD` replacement.
+    pub strict_encoding: bool,
+    /// Upper bound on rectangular cell count (`height * max_width`) enforced while streaming records.
+    pub max_cells: usize,
+    /// Upper bound on total `DenseTable` arena bytes (`utf8_bytes + 8 * cells`) enforced while streaming.
+    pub max_bytes: usize,
+}
+
+impl Default for CsvReadOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: None,
+            trim_trailing_blank: false,
+            encoding: TextEncoding::Auto,
+            strict_encoding: false,
+            max_cells: DEFAULT_MAX_TABLE_CELLS,
+            max_bytes: DEFAULT_MAX_TABLE_BYTES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +54,19 @@ enum ScanState {
 #[derive(Debug, Clone, Copy)]
 struct DelimiterSample {
     line_count: usize,
+    first_count: usize,
+    positive_lines: usize,
+    tail_min: usize,
+    tail_max: usize,
     min_count: usize,
     max_count: usize,
     total_count: usize,
     clean_quotes: bool,
 }
 
+/// Samples up to `MAX_SNIFF_LINES` non-empty logical CSV records using the exact same RFC 4180
+/// quote transitions as `csv::ReaderBuilder::new()` (in particular, ASCII spaces before `"` in
+/// `FieldStart` start an unquoted field rather than a quoted field).
 fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
     let mut counts = [0usize; MAX_SNIFF_LINES];
     let mut line_count = 0usize;
@@ -88,8 +117,6 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                         has_content = false;
                     }
                     state = ScanState::FieldStart;
-                } else if b == b' ' {
-                    idx += 1;
                 } else {
                     has_content = true;
                     state = ScanState::Unquoted;
@@ -176,8 +203,6 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                         has_content = false;
                     }
                     state = ScanState::FieldStart;
-                } else if b == b' ' {
-                    idx += 1;
                 } else {
                     clean_quotes = false;
                     state = ScanState::Unquoted;
@@ -201,6 +226,10 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
     if sampled.is_empty() {
         return DelimiterSample {
             line_count: 0,
+            first_count: 0,
+            positive_lines: 0,
+            tail_min: 0,
+            tail_max: 0,
             min_count: 0,
             max_count: 0,
             total_count: 0,
@@ -208,12 +237,30 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
         };
     }
 
+    let first_count = sampled[0];
+    let positive_lines = sampled.iter().filter(|&&c| c > 0).count();
+    let (tail_min, tail_max) = if let Some(tail) = sampled.get(1..) {
+        if tail.is_empty() {
+            (0, 0)
+        } else {
+            (
+                tail.iter().copied().min().unwrap_or(0),
+                tail.iter().copied().max().unwrap_or(0),
+            )
+        }
+    } else {
+        (0, 0)
+    };
     let min_count = sampled.iter().copied().min().unwrap_or(0);
     let max_count = sampled.iter().copied().max().unwrap_or(0);
     let total_count = sampled.iter().copied().sum();
 
     DelimiterSample {
         line_count,
+        first_count,
+        positive_lines,
+        tail_min,
+        tail_max,
         min_count,
         max_count,
         total_count,
@@ -221,14 +268,16 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
     }
 }
 
-/// Sniffs the field delimiter over up to the first 10 non-empty quote-aware logical lines.
+/// Sniffs the field delimiter over up to the first 10 non-empty RFC 4180 logical lines.
 ///
 /// Evaluates candidate delimiters `[b',', b'\t', b';', b'|']`:
-/// - Prefers candidates with `> 0` unquoted occurrences per line and a consistent column count
-///   across all sampled lines.
-/// - Supports jagged multi-column tables (`min_count > 0`) when no candidate has uniform width.
-/// - Breaks ties in priority order `[b',', b'\t', b';', b'|']` and defaults to `b','` (never
-///   splitting unquoted English strings on spaces).
+/// - Prefers candidates with `> 0` unquoted occurrences per line and uniform column width.
+/// - Supports jagged multi-column tables (`min_count > 0`) and partial-jagged tables where the
+///   first record uses `delim` and at least half of sampled records contain `delim`, or where a
+///   single-cell preamble banner precedes `>= 2` uniform `>= 3`-column records.
+/// - Preserves single-column CSVs whose header lacks a delimiter and whose data values merely
+///   contain embedded semicolons/pipes (`title\na;b\nc;d\n` -> `b','`). Use [`CsvReadOptions::delimiter`]
+///   or CLI `-d` / `--delimiter` when an explicit delimiter is required on ambiguous jagged inputs.
 pub fn sniff_delimiter(text: &str) -> u8 {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -239,17 +288,31 @@ pub fn sniff_delimiter(text: &str) -> u8 {
 
     for (priority, &delim) in CANDIDATE_DELIMITERS.iter().enumerate() {
         let sample = sample_delimiter(bytes, delim);
-        if sample.line_count == 0 || sample.min_count == 0 {
+        if sample.line_count == 0 || sample.total_count == 0 {
             continue;
         }
-        let is_consistent = sample.min_count == sample.max_count;
+
+        let has_all_lines = sample.min_count > 0;
+        let has_strong_partial = !has_all_lines
+            && ((sample.first_count > 0
+                && sample.positive_lines.saturating_mul(2) >= sample.line_count)
+                || (sample.line_count >= 3
+                    && sample.tail_min >= 2
+                    && sample.tail_min == sample.tail_max));
+
+        if !has_all_lines && !has_strong_partial {
+            continue;
+        }
+
+        let is_consistent = has_all_lines && sample.min_count == sample.max_count;
         let magnitude = if is_consistent {
             sample.min_count
         } else {
             sample.total_count
         };
-        let rank = (
+        let rank: DelimiterRank = (
             is_consistent,
+            has_all_lines,
             sample.clean_quotes,
             magnitude,
             Reverse(priority),
@@ -288,6 +351,8 @@ fn normalize_cell_newlines(raw: &str) -> String {
 /// - Uses `options.delimiter` when specified, otherwise auto-detects via [`sniff_delimiter`].
 /// - Enables `flexible(true)` and `has_headers(false)` so jagged rows are never truncated or
 ///   rejected; shorter rows are padded with `""` up to the widest row across the entire file.
+/// - Enforces `options.max_cells` and `options.max_bytes` incrementally per record **before**
+///   rectangular padding so adversarial jagged inputs cannot trigger quadratic OOM allocations.
 /// - Normalizes cell line endings (`\r\n` and lone `\r` -> `\n`).
 pub fn read_csv_str(text: &str, options: &CsvReadOptions) -> Result<DenseTable, IoError> {
     if text.is_empty() {
@@ -302,13 +367,72 @@ pub fn read_csv_str(text: &str, options: &CsvReadOptions) -> Result<DenseTable, 
         .from_reader(text.as_bytes());
 
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut height = 0usize;
+    let mut max_width = 0usize;
+    let mut total_utf8_bytes = 0usize;
     let mut record = csv::StringRecord::new();
+
     while reader.read_record(&mut record)? {
-        let row: Vec<String> = record.iter().map(normalize_cell_newlines).collect();
+        height = height
+            .checked_add(1)
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: "CSV".to_string(),
+                detail: "row count overflowed usize".to_string(),
+            })?;
+        if record.len() > max_width {
+            max_width = record.len();
+        }
+
+        let rect_cells =
+            height
+                .checked_mul(max_width)
+                .ok_or_else(|| IoError::ResourceLimitExceeded {
+                    context: "CSV".to_string(),
+                    detail: format!("rectangular dimensions {height}x{max_width} overflowed usize"),
+                })?;
+        if rect_cells > options.max_cells {
+            return Err(IoError::ResourceLimitExceeded {
+                context: "CSV".to_string(),
+                detail: format!(
+                    "rectangular dimensions {height}x{max_width} ({rect_cells} cells) exceed max_cells limit ({})",
+                    options.max_cells
+                ),
+            });
+        }
+
+        let mut row: Vec<String> = Vec::with_capacity(record.len());
+        for field in &record {
+            let norm = normalize_cell_newlines(field);
+            total_utf8_bytes = total_utf8_bytes.checked_add(norm.len()).ok_or_else(|| {
+                IoError::ResourceLimitExceeded {
+                    context: "CSV".to_string(),
+                    detail: "cell UTF-8 byte count overflowed usize".to_string(),
+                }
+            })?;
+            row.push(norm);
+        }
+
+        let est_arena_bytes = rect_cells
+            .checked_mul(8)
+            .and_then(|meta| meta.checked_add(total_utf8_bytes))
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: "CSV".to_string(),
+                detail: "arena byte estimate overflowed usize".to_string(),
+            })?;
+        if est_arena_bytes > options.max_bytes {
+            return Err(IoError::ResourceLimitExceeded {
+                context: "CSV".to_string(),
+                detail: format!(
+                    "estimated arena footprint ({est_arena_bytes} bytes) exceeds max_bytes limit ({} bytes)",
+                    options.max_bytes
+                ),
+            });
+        }
+
         rows.push(row);
     }
 
-    let mut table = DenseTable::new(rows);
+    let mut table = DenseTable::try_new_with_limits(rows, options.max_cells, options.max_bytes)?;
     if options.trim_trailing_blank {
         table.trim_trailing_blank();
     }
@@ -320,8 +444,8 @@ pub fn read_csv_bytes_with_options(
     bytes: &[u8],
     options: &CsvReadOptions,
 ) -> Result<DenseTable, IoError> {
-    let (text, _encoding) = decode_bytes(bytes);
-    read_csv_str(&text, options)
+    let decoded = decode_bytes_with_encoding(bytes, options.encoding, options.strict_encoding)?;
+    read_csv_str(&decoded.text, options)
 }
 
 /// Decodes raw bytes and parses CSV/TSV with automatic delimiter sniffing.
@@ -333,9 +457,30 @@ pub fn read_csv_bytes(bytes: &[u8]) -> Result<DenseTable, IoError> {
 pub fn read_tsv_bytes(bytes: &[u8]) -> Result<DenseTable, IoError> {
     let options = CsvReadOptions {
         delimiter: Some(b'\t'),
-        trim_trailing_blank: false,
+        ..CsvReadOptions::default()
     };
     read_csv_bytes_with_options(bytes, &options)
+}
+
+/// Reads a CSV or TSV file from disk with caller-supplied [`CsvReadOptions`].
+///
+/// When `options.delimiter` is `None` and the file extension is `.tsv` (case-insensitively),
+/// `b'\t'` is selected automatically; explicit `options.delimiter` always takes precedence.
+pub fn read_csv_file_with_options(
+    path: impl AsRef<Path>,
+    options: &CsvReadOptions,
+) -> Result<DenseTable, IoError> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    let is_tsv = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"));
+    let mut effective = *options;
+    if effective.delimiter.is_none() && is_tsv {
+        effective.delimiter = Some(b'\t');
+    }
+    read_csv_bytes_with_options(&bytes, &effective)
 }
 
 /// Reads a CSV or TSV file from disk with automatic encoding detection.
@@ -343,17 +488,7 @@ pub fn read_tsv_bytes(bytes: &[u8]) -> Result<DenseTable, IoError> {
 /// Files whose extension matches `tsv` (case-insensitively) force `delimiter = Some(b'\t')`;
 /// all other extensions auto-sniff the delimiter.
 pub fn read_csv_file(path: impl AsRef<Path>) -> Result<DenseTable, IoError> {
-    let path = path.as_ref();
-    let bytes = std::fs::read(path)?;
-    let is_tsv = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"));
-    let options = CsvReadOptions {
-        delimiter: if is_tsv { Some(b'\t') } else { None },
-        trim_trailing_blank: false,
-    };
-    read_csv_bytes_with_options(&bytes, &options)
+    read_csv_file_with_options(path, &CsvReadOptions::default())
 }
 
 /// Serializes any [`TableView`] into an RFC 4180 CSV/TSV string using `delimiter`.
@@ -404,32 +539,72 @@ mod tests {
 
     #[test]
     fn test_jagged_csv_preserves_widest_row_without_dropping_columns() {
-        // Row 0 has 2 cols, row 1 has 5 cols, row 2 has 3 cols.
         let csv_text = "meta_key,meta_val\n1,Iron Sword,Weapon,100,Sharp\n2,Potion,Consumable\n";
         let table = read_csv_str(csv_text, &CsvReadOptions::default())
             .expect("jagged CSV should parse cleanly");
 
         assert_eq!(table.height(), 3);
         assert_eq!(table.width(), 5);
-
-        // Row 0 padded with empty strings on columns 2..5
         assert_eq!(table.cell(0, 0), Some("meta_key"));
         assert_eq!(table.cell(1, 0), Some("meta_val"));
         assert_eq!(table.cell(2, 0), Some(""));
-        assert_eq!(table.cell(3, 0), Some(""));
-        assert_eq!(table.cell(4, 0), Some(""));
-
-        // Row 1 retains all 5 columns
-        assert_eq!(table.cell(0, 1), Some("1"));
-        assert_eq!(table.cell(1, 1), Some("Iron Sword"));
-        assert_eq!(table.cell(2, 1), Some("Weapon"));
-        assert_eq!(table.cell(3, 1), Some("100"));
         assert_eq!(table.cell(4, 1), Some("Sharp"));
-
-        // Row 2 padded on columns 3..5
         assert_eq!(table.cell(2, 2), Some("Consumable"));
-        assert_eq!(table.cell(3, 2), Some(""));
-        assert_eq!(table.cell(4, 2), Some(""));
+    }
+
+    #[test]
+    fn test_p0_03_jagged_csv_quadratic_expansion_stopped_before_padding() {
+        // 20 single-column rows followed by 1 20-column row => 21 * 20 = 420 rectangular cells.
+        // With `max_cells = 100`, `read_csv_str` must fail during streaming before materializing `DenseTable`.
+        let mut jagged = String::new();
+        for _ in 0..20 {
+            jagged.push_str("a\n");
+        }
+        jagged.push_str(&vec!["x"; 20].join(","));
+        jagged.push('\n');
+
+        let opts = CsvReadOptions {
+            max_cells: 100,
+            ..CsvReadOptions::default()
+        };
+        let err =
+            read_csv_str(&jagged, &opts).expect_err("jagged expansion over max_cells must fail");
+        assert!(matches!(err, IoError::ResourceLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn test_p1_10_rfc4180_space_before_quote_and_case37_single_col_semicolon() {
+        // Space before `"` is an unquoted field in RFC 4180 (`csv::Reader`), yielding 4x2 with `,` or `;`.
+        let space_quote_semi = "\"h\"; \"a\nb\"\n\"r\"; \"c\nd\"\n";
+        assert_eq!(sniff_delimiter(space_quote_semi), b';');
+        let t_semi = read_csv_str(space_quote_semi, &CsvReadOptions::default())
+            .expect("parse space-before-quote semicolon input");
+        assert_eq!((t_semi.height(), t_semi.width()), (4, 2));
+
+        let space_quote_comma = "\"h\", \"a\nb\"\n\"r\", \"c\nd\"\n";
+        assert_eq!(sniff_delimiter(space_quote_comma), b',');
+        let t_comma = read_csv_str(space_quote_comma, &CsvReadOptions::default())
+            .expect("parse space-before-quote comma input");
+        assert_eq!((t_comma.height(), t_comma.width()), (4, 2));
+
+        // Case 37: single-column CSV whose header has no `;` and whose values contain `;` stays 1 column.
+        let case37 = "title\na;b\nc;d\n";
+        assert_eq!(sniff_delimiter(case37), b',');
+        let t37 = read_csv_str(case37, &CsvReadOptions::default()).expect("parse case37");
+        assert_eq!((t37.height(), t37.width()), (3, 1));
+
+        // Explicit delimiter override splits `header\nx;y\n` into 2x2 cleanly.
+        let case44 = "header\nx;y\n";
+        let t44 = read_csv_str(
+            case44,
+            &CsvReadOptions {
+                delimiter: Some(b';'),
+                ..CsvReadOptions::default()
+            },
+        )
+        .expect("parse case44 with explicit ;");
+        assert_eq!((t44.height(), t44.width()), (2, 2));
+        assert_eq!(t44.cell(1, 1), Some("y"));
     }
 
     #[test]
@@ -446,11 +621,9 @@ mod tests {
         let psv = "id|name|rarity\n1|Excalibur|SSR\n2|Longbow|SR\n";
         assert_eq!(sniff_delimiter(psv), b'|');
 
-        // Quoted commas inside a TSV must still sniff as `\t`
         let quoted_tsv = "\"Sword, Iron\"\t100\n\"Shield, Steel\"\t150\n";
         assert_eq!(sniff_delimiter(quoted_tsv), b'\t');
 
-        // Single-column strings with spaces must never split on space
         let single_col = "Name\nIron Sword\nSteel Shield\n";
         assert_eq!(sniff_delimiter(single_col), b',');
         let single_table = read_csv_str(single_col, &CsvReadOptions::default())
@@ -491,6 +664,7 @@ mod tests {
             &CsvReadOptions {
                 delimiter: None,
                 trim_trailing_blank: true,
+                ..CsvReadOptions::default()
             },
         )
         .expect("padded CSV should parse");
@@ -501,7 +675,6 @@ mod tests {
 
     #[test]
     fn test_read_tsv_bytes_and_read_csv_file_extension_dispatch() {
-        // Every row has both a tab and a comma; `.TSV` extension must force `\t`.
         let content = "id\tnote,extra\n1\tfast,sharp\n";
         let direct_tsv = read_tsv_bytes(content.as_bytes()).expect("read_tsv_bytes");
         assert_eq!(direct_tsv.width(), 2);

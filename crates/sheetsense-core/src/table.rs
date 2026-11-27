@@ -97,6 +97,62 @@ impl<T: TableView + ?Sized> TableView for Box<T> {
     }
 }
 
+/// Default upper bound on materialized cells in a single [`DenseTable`] (`64,000,000` cells).
+pub const DEFAULT_MAX_TABLE_CELLS: usize = 64_000_000;
+
+/// Default upper bound on total arena bytes (`buf + offsets + lens`) in a single [`DenseTable`] (`512 MiB`).
+pub const DEFAULT_MAX_TABLE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Error returned when constructing a [`DenseTable`] whose dimensions or memory footprint
+/// overflow or exceed configured safety limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableAllocationError {
+    /// `width * height` or internal arena byte accounting overflowed `usize`.
+    DimensionsOverflow {
+        /// Requested column count.
+        width: usize,
+        /// Requested row count.
+        height: usize,
+    },
+    /// Total cells (`width * height`) exceeded `max_cells`.
+    CellLimitExceeded {
+        /// Requested cell count.
+        cells: usize,
+        /// Configured cell cap.
+        max_cells: usize,
+    },
+    /// Estimated arena memory (`utf8_bytes + offsets + lens`) exceeded `max_bytes`.
+    ByteLimitExceeded {
+        /// Estimated arena footprint in bytes.
+        bytes: usize,
+        /// Configured byte cap.
+        max_bytes: usize,
+    },
+    /// Underlying allocator refused the requested reservation.
+    OutOfMemory,
+}
+
+impl std::fmt::Display for TableAllocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DimensionsOverflow { width, height } => {
+                write!(f, "table dimensions {height}x{width} overflowed usize")
+            }
+            Self::CellLimitExceeded { cells, max_cells } => write!(
+                f,
+                "table cell count ({cells}) exceeds maximum limit ({max_cells})"
+            ),
+            Self::ByteLimitExceeded { bytes, max_bytes } => write!(
+                f,
+                "table arena footprint ({bytes} bytes) exceeds maximum limit ({max_bytes} bytes)"
+            ),
+            Self::OutOfMemory => write!(f, "failed to reserve memory for DenseTable"),
+        }
+    }
+}
+
+impl std::error::Error for TableAllocationError {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct DenseArena {
     buf: String,
@@ -106,19 +162,81 @@ struct DenseArena {
 }
 
 impl DenseArena {
-    fn from_rows(rows: &[Vec<String>], width: usize, height: usize) -> Self {
-        let total = width.saturating_mul(height);
+    fn validate_and_reserve(
+        width: usize,
+        height: usize,
+        byte_cap: usize,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<(usize, String, Vec<usize>, Vec<u32>), TableAllocationError> {
+        let total = width
+            .checked_mul(height)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
         if total == 0 {
-            return Self::default();
+            return Ok((0, String::new(), Vec::new(), Vec::new()));
         }
-        let byte_cap: usize = rows
-            .iter()
-            .take(height)
-            .map(|r| r.iter().take(width).map(String::len).sum::<usize>())
-            .sum();
-        let mut buf = String::with_capacity(byte_cap);
-        let mut offsets = Vec::with_capacity(total.saturating_add(1));
-        let mut lens = Vec::with_capacity(total);
+        if total > max_cells {
+            return Err(TableAllocationError::CellLimitExceeded {
+                cells: total,
+                max_cells,
+            });
+        }
+        let offsets_len = total
+            .checked_add(1)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let offsets_bytes = offsets_len
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let lens_bytes = total
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let est_bytes = byte_cap
+            .checked_add(offsets_bytes)
+            .and_then(|acc| acc.checked_add(lens_bytes))
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        if est_bytes > max_bytes {
+            return Err(TableAllocationError::ByteLimitExceeded {
+                bytes: est_bytes,
+                max_bytes,
+            });
+        }
+
+        let mut buf = String::new();
+        buf.try_reserve_exact(byte_cap)
+            .map_err(|_| TableAllocationError::OutOfMemory)?;
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(offsets_len)
+            .map_err(|_| TableAllocationError::OutOfMemory)?;
+        let mut lens = Vec::new();
+        lens.try_reserve_exact(total)
+            .map_err(|_| TableAllocationError::OutOfMemory)?;
+
+        Ok((total, buf, offsets, lens))
+    }
+
+    fn try_from_rows(
+        rows: &[Vec<String>],
+        width: usize,
+        height: usize,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
+        let mut byte_cap = 0usize;
+        for row in rows.iter().take(height) {
+            for cell in row.iter().take(width) {
+                byte_cap = byte_cap
+                    .checked_add(cell.len())
+                    .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+            }
+        }
+
+        let (total, mut buf, mut offsets, mut lens) =
+            Self::validate_and_reserve(width, height, byte_cap, max_cells, max_bytes)?;
+        if total == 0 {
+            return Ok(Self::default());
+        }
+
         let mut has_oversized = false;
         offsets.push(0);
 
@@ -144,23 +262,37 @@ impl DenseArena {
             }
         }
 
-        Self {
+        Ok(Self {
             buf,
             offsets,
             lens,
             has_oversized,
-        }
+        })
     }
 
-    fn from_flat_slice(cells: &[String], width: usize, height: usize) -> Self {
-        let total = width.saturating_mul(height);
-        if total == 0 {
-            return Self::default();
+    fn try_from_flat_slice(
+        cells: &[String],
+        width: usize,
+        height: usize,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
+        let total_check = width
+            .checked_mul(height)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let mut byte_cap = 0usize;
+        for cell in cells.iter().take(total_check) {
+            byte_cap = byte_cap
+                .checked_add(cell.len())
+                .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
         }
-        let byte_cap: usize = cells.iter().take(total).map(String::len).sum();
-        let mut buf = String::with_capacity(byte_cap);
-        let mut offsets = Vec::with_capacity(total.saturating_add(1));
-        let mut lens = Vec::with_capacity(total);
+
+        let (total, mut buf, mut offsets, mut lens) =
+            Self::validate_and_reserve(width, height, byte_cap, max_cells, max_bytes)?;
+        if total == 0 {
+            return Ok(Self::default());
+        }
+
         let mut has_oversized = false;
         offsets.push(0);
 
@@ -177,12 +309,12 @@ impl DenseArena {
             }
         }
 
-        Self {
+        Ok(Self {
             buf,
             offsets,
             lens,
             has_oversized,
-        }
+        })
     }
 }
 
@@ -231,43 +363,102 @@ impl<'de> serde::Deserialize<'de> for DenseTable {
         }
 
         let de = DenseTableDe::deserialize(deserializer)?;
-        Ok(Self::from_flat(de.width, de.height, de.cells))
+        Self::try_from_flat(de.width, de.height, de.cells).map_err(serde::de::Error::custom)
     }
 }
 
 impl DenseTable {
-    /// Constructs a rectangular `DenseTable` from potentially jagged rows.
-    ///
-    /// Shorter rows are padded with empty strings up to the maximum row width across the table.
-    /// An empty outer `rows` vector produces a `0x0` table.
-    pub fn new(rows: Vec<Vec<String>>) -> Self {
+    /// Fallibly constructs a rectangular `DenseTable` under explicit `max_cells` and `max_bytes`
+    /// caps without panicking on overflow or excessive jagged dimensions.
+    pub fn try_new_with_limits(
+        rows: Vec<Vec<String>>,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
         if rows.is_empty() {
-            return Self::empty();
+            return Ok(Self::empty());
         }
         let height = rows.len();
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         if width == 0 {
-            return Self {
+            return Ok(Self {
                 arena: Arc::new(DenseArena::default()),
                 width: 0,
                 height,
-            };
+            });
         }
-        Self {
-            arena: Arc::new(DenseArena::from_rows(&rows, width, height)),
+        let arena = DenseArena::try_from_rows(&rows, width, height, max_cells, max_bytes)?;
+        Ok(Self {
+            arena: Arc::new(arena),
             width,
             height,
+        })
+    }
+
+    /// Fallibly constructs a rectangular `DenseTable` using [`DEFAULT_MAX_TABLE_CELLS`] and
+    /// [`DEFAULT_MAX_TABLE_BYTES`].
+    pub fn try_new(rows: Vec<Vec<String>>) -> Result<Self, TableAllocationError> {
+        Self::try_new_with_limits(rows, DEFAULT_MAX_TABLE_CELLS, DEFAULT_MAX_TABLE_BYTES)
+    }
+
+    /// Fallibly constructs a `DenseTable` from a flat row-major cell vector under explicit
+    /// `max_cells` and `max_bytes` limits.
+    pub fn try_from_flat_with_limits(
+        width: usize,
+        height: usize,
+        cells: Vec<String>,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
+        if width == 0 || height == 0 {
+            return Ok(Self {
+                arena: Arc::new(DenseArena::default()),
+                width,
+                height,
+            });
         }
+        let arena = DenseArena::try_from_flat_slice(&cells, width, height, max_cells, max_bytes)?;
+        Ok(Self {
+            arena: Arc::new(arena),
+            width,
+            height,
+        })
+    }
+
+    /// Fallibly constructs a `DenseTable` from a flat row-major cell vector using
+    /// [`DEFAULT_MAX_TABLE_CELLS`] and [`DEFAULT_MAX_TABLE_BYTES`].
+    pub fn try_from_flat(
+        width: usize,
+        height: usize,
+        cells: Vec<String>,
+    ) -> Result<Self, TableAllocationError> {
+        Self::try_from_flat_with_limits(
+            width,
+            height,
+            cells,
+            DEFAULT_MAX_TABLE_CELLS,
+            DEFAULT_MAX_TABLE_BYTES,
+        )
+    }
+
+    /// Constructs a rectangular `DenseTable` from potentially jagged rows.
+    ///
+    /// Shorter rows are padded with empty strings up to the maximum row width across the table.
+    /// If dimensions overflow or exceed [`DEFAULT_MAX_TABLE_CELLS`] / [`DEFAULT_MAX_TABLE_BYTES`],
+    /// returns [`Self::empty()`] instead of panicking; use [`Self::try_new`] when a structured
+    /// [`TableAllocationError`] is desired.
+    pub fn new(rows: Vec<Vec<String>>) -> Self {
+        Self::try_new(rows).unwrap_or_else(|_| Self::empty())
     }
 
     /// Constructs a `DenseTable` from a flat row-major cell vector, safely padding missing trailing
     /// cells with empty strings if `cells.len() < width * height`.
+    ///
+    /// Never panics on invalid or overflowing `(width, height)` (such as `(usize::MAX, 1)`),
+    /// returning [`Self::empty()`] when limits are exceeded; use [`Self::try_from_flat`] to
+    /// inspect [`TableAllocationError`].
     pub fn from_flat(width: usize, height: usize, cells: Vec<String>) -> Self {
-        Self {
-            arena: Arc::new(DenseArena::from_flat_slice(&cells, width, height)),
-            width,
-            height,
-        }
+        Self::try_from_flat(width, height, cells).unwrap_or_else(|_| Self::empty())
     }
 
     /// Creates an empty `0x0` table.
@@ -601,7 +792,138 @@ pub fn normalize_cell(raw: &str, ignore_whitespace: bool, ignore_case: bool) -> 
     }
 }
 
-/// Compares two cell strings under `CompareOptions` (whitespace, case, and optional `f64` epsilon).
+fn parse_canonical_decimal(raw: &str) -> Option<(bool, &str, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (neg, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    if unsigned.is_empty() {
+        return None;
+    }
+    let (int_raw, frac_raw) = match unsigned.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (unsigned, ""),
+    };
+    if int_raw.is_empty() && frac_raw.is_empty() {
+        return None;
+    }
+    if !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_digits = int_raw.trim_start_matches('0');
+    let frac_digits = frac_raw.trim_end_matches('0');
+    let normalized_neg = if int_digits.is_empty() && frac_digits.is_empty() {
+        false
+    } else {
+        neg
+    };
+    Some((normalized_neg, int_digits, frac_digits))
+}
+
+fn parse_scaled_i128(
+    neg: bool,
+    int_digits: &str,
+    frac_digits: &str,
+    target_scale: usize,
+) -> Option<i128> {
+    let mut acc: i128 = 0;
+    let mut push_digit = |d: i128| -> Option<()> {
+        acc = acc.checked_mul(10)?;
+        if neg {
+            acc = acc.checked_sub(d)?;
+        } else {
+            acc = acc.checked_add(d)?;
+        }
+        Some(())
+    };
+
+    for b in int_digits.bytes() {
+        push_digit(i128::from(b - b'0'))?;
+    }
+    for i in 0..target_scale {
+        let digit = frac_digits
+            .as_bytes()
+            .get(i)
+            .map_or(0, |&b| i128::from(b - b'0'));
+        push_digit(digit)?;
+    }
+    Some(acc)
+}
+
+/// Exact-first numeric tolerance comparison supporting arbitrary-precision integer distinction
+/// (e.g. `2^53` vs `2^53 + 1` under `eps = 0.0`) and 128-bit scaled fixed-point arithmetic before
+/// falling back to IEEE-754 `f64` for scientific notation.
+pub fn numbers_within_epsilon(a: &str, b: &str, eps: f64) -> bool {
+    if eps.is_nan() || eps < 0.0 {
+        return false;
+    }
+    if !eps.is_finite() {
+        return a.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            && b.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    }
+
+    if let (Some((na, ia, fa)), Some((nb, ib, fb))) =
+        (parse_canonical_decimal(a), parse_canonical_decimal(b))
+    {
+        if (na, ia, fa) == (nb, ib, fb) {
+            return true;
+        }
+        if eps == 0.0 {
+            return false;
+        }
+        if fa.is_empty() && fb.is_empty() {
+            if eps < 1.0 {
+                return false;
+            }
+            if let (Some(va), Some(vb)) = (
+                parse_scaled_i128(na, ia, "", 0),
+                parse_scaled_i128(nb, ib, "", 0),
+            ) {
+                let diff = va.abs_diff(vb);
+                if eps >= (u128::MAX as f64) {
+                    return true;
+                }
+                let max_int_diff = eps.floor() as u128;
+                return diff <= max_int_diff;
+            }
+        } else {
+            let scale = fa.len().max(fb.len());
+            if scale <= 18 {
+                if let (Some(va), Some(vb)) = (
+                    parse_scaled_i128(na, ia, fa, scale),
+                    parse_scaled_i128(nb, ib, fb, scale),
+                ) {
+                    let diff_scaled = va.abs_diff(vb);
+                    if diff_scaled < (1u128 << 53) {
+                        let scale_i32 = i32::try_from(scale).unwrap_or(0);
+                        let pow10 = 10_f64.powi(scale_i32);
+                        return (diff_scaled as f64) / pow10 <= eps * (1.0 + 1e-12);
+                    }
+                }
+            }
+        }
+    }
+
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(fa), Ok(fb)) => fa.is_finite() && fb.is_finite() && (fa - fb).abs() <= eps,
+        _ => false,
+    }
+}
+
+/// Compares two cell strings under `CompareOptions` (whitespace, case, and optional numeric epsilon).
 pub fn cells_equal(a: &str, b: &str, options: &CompareOptions) -> bool {
     if a == b {
         return true;
@@ -614,10 +936,7 @@ pub fn cells_equal(a: &str, b: &str, options: &CompareOptions) -> bool {
     let Some(eps) = options.ignore_epsilon else {
         return false;
     };
-    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-        (Ok(fa), Ok(fb)) => fa.is_finite() && fb.is_finite() && (fa - fb).abs() <= eps,
-        _ => false,
-    }
+    numbers_within_epsilon(a, b, eps)
 }
 
 /// Single-table interned view storing per-column `SymbolId`s, data-region column cardinalities,

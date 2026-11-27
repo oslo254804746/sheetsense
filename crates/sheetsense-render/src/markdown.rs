@@ -8,6 +8,7 @@ use sheetsense_core::{
 use crate::folding::{
     compute_collision_free_arrow, compute_visible_cols, compute_visible_rows, VisibleItem,
 };
+use crate::highlighter::classify_meta_header_marker;
 
 /// Configuration options controlling Markdown diff rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,9 +17,14 @@ pub struct MarkdownOptions {
     pub include_summary: bool,
 }
 
-/// Escapes special characters so cell text never breaks a GFM pipe table.
+/// Escapes special characters so literal cell text never breaks a GFM pipe table or triggers
+/// unintended HTML tags, entities, links, or inline emphasis (`P2-03`).
 ///
-/// Escapes `\` -> `\\`, `|` -> `\|`, and normalizes `\r\n`, `\r`, and `\n` to `<br>`.
+/// - Escapes `\` -> `\\`, `|` -> `\|`, `` ` `` -> `` \` ``, `*` -> `\*`, `_` -> `\_`,
+///   `~` -> `\~`, `[` -> `\[`, `]` -> `\]`.
+/// - Escapes `&` -> `&amp;` and `<` -> `&lt;` so literal tags (`<b>`) and entities (`&copy;`)
+///   render verbatim while preserving readable inline arrows (`Lv1->Lv2`) and renderer `<br>` tags.
+/// - Normalizes `\r\n`, `\r`, and `\n` to `<br>`.
 pub fn escape_markdown_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -26,6 +32,14 @@ pub fn escape_markdown_cell(raw: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '`' => out.push_str("\\`"),
+            '*' => out.push_str("\\*"),
+            '_' => out.push_str("\\_"),
+            '~' => out.push_str("\\~"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
@@ -75,7 +89,10 @@ pub fn render_markdown_with_options(
                 if let Some(col) = diff.columns.get(c_idx) {
                     match col.display_name() {
                         Some(name) => out.push_str(&escape_markdown_cell(name)),
-                        None => out.push_str(&format!("col_{}", c_idx.saturating_add(1))),
+                        None => out.push_str(&escape_markdown_cell(&format!(
+                            "col_{}",
+                            c_idx.saturating_add(1)
+                        ))),
                     }
                 }
             }
@@ -174,17 +191,23 @@ fn render_schema_row(out: &mut String, diff: &StructuredDiff, visible_cols: &[Vi
 
 fn render_row(out: &mut String, row: &RowDiff, visible_cols: &[VisibleItem], arrow: &str) {
     let marker = match (row.kind, row.is_moved) {
-        (RowKind::Header, _) => "@@".to_string(),
+        (RowKind::Header, _) => classify_meta_header_marker(row, arrow),
         (RowKind::Inserted, _) => "+++".to_string(),
         (RowKind::Deleted, _) => "---".to_string(),
         (RowKind::Modified, true) => format!(":{arrow}"),
         (RowKind::Modified, false) => arrow.to_string(),
         (RowKind::Unchanged, true) => ":".to_string(),
-        (RowKind::Unchanged, false) => String::new(),
+        (RowKind::Unchanged, false) => {
+            if row.cells.iter().any(|c| matches!(c, CellDiff::Inserted(_))) {
+                "+".to_string()
+            } else {
+                String::new()
+            }
+        }
     };
 
     out.push_str("| ");
-    out.push_str(&escape_markdown_cell(&marker));
+    out.push_str(&marker);
     out.push_str(" |");
 
     for vis_col in visible_cols {
@@ -243,11 +266,21 @@ mod tests {
     }
 
     #[test]
-    fn escape_markdown_cell_handles_pipes_backslashes_and_newlines() {
+    fn escape_markdown_cell_handles_pipes_backslashes_newlines_html_entities_and_emphasis() {
         assert_eq!(
             escape_markdown_cell("a | b\\c\r\nd\ne\rf\\"),
             "a \\| b\\\\c<br>d<br>e<br>f\\\\"
         );
+        let rich = escape_markdown_cell("<b>hi</b> &copy; [x](y) *em* _u_ `code` ~del~");
+        assert!(!rich.contains("<b>"));
+        assert!(!rich.contains("</b>"));
+        assert!(!rich.contains("&copy;"));
+        assert!(rich.contains("&lt;b>hi&lt;/b>"));
+        assert!(rich.contains("&amp;copy;"));
+        assert!(rich.contains("\\[x\\](y)"));
+        assert!(rich.contains("\\*em\\*"));
+        assert!(rich.contains("\\_u\\_"));
+        assert!(rich.contains("\\`code\\`"));
     }
 
     #[test]
@@ -261,7 +294,6 @@ mod tests {
         assert!(md.contains("| \u{0394} | id | note \\| raw |"));
         assert!(md.contains("first\\|part<br>second -> first\\|part<br>third\\\\"));
 
-        // Verify every table line has the exact same number of unescaped `|` delimiters (4 pipes for 3 columns).
         for line in md.lines() {
             let unescaped_pipes = count_unescaped_pipes(line);
             assert_eq!(
@@ -343,7 +375,7 @@ mod tests {
         );
         assert!(md.starts_with("**Summary:** +1 inserted rows, -0 deleted rows, ~1 modified rows"));
         assert!(md.contains("| ! |  | (price) | +++ |"));
-        assert!(md.contains("| @@ | ##int | ##int -> ##float | ##str |"));
+        assert!(md.contains("| @-> | ##int | ##int -> ##float | ##str |"));
 
         let empty = DenseTable::empty();
         let empty_diff = compare_tables(&empty, &empty, &opts).structured;

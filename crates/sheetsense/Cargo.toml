@@ -2,6 +2,7 @@
 name = "sheetsense"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Intelligent CSV/TSV/Excel structural diff SDK for Rust"
@@ -22,6 +23,7 @@ rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 rust_xlsxwriter.workspace = true
+unicode-width.workspace = true
 
 [lints]
 workspace = true

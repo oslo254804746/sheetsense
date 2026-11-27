@@ -13,7 +13,8 @@ pub mod json;
 pub mod markdown;
 
 pub use ansi::{
-    pad_or_truncate_visual, render_ansi, render_ansi_with_options, strip_ansi_codes, AnsiOptions,
+    pad_or_truncate_visual, render_ansi, render_ansi_with_options, sanitize_inline_text,
+    strip_ansi_codes, AnsiOptions,
 };
 pub use error::RenderError;
 pub use folding::{

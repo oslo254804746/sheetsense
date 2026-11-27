@@ -52,7 +52,7 @@ impl Unit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HeaderMode {
-    /// Automatically detects the best header row pair within the first 5 rows.
+    /// Automatically detects the best header row pair within the first 12 rows.
     /// When `meta_prefix` is `Some(prefix)` (e.g. `"##"` for Luban config sheets),
     /// consecutive rows whose column 0 starts with `prefix` are frozen into the header block.
     Auto { meta_prefix: Option<String> },

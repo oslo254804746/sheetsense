@@ -2,6 +2,7 @@
 name = "sheetsense-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Command-line tabular diff tool and Git diff driver powered by SheetSense"

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use sheetsense::{
     AnsiOptions, AnyDiffReport, HeaderMode, MoveDisplayStrategy, SheetSense, SheetSenseError,
+    TextEncoding,
 };
 
 /// Output rendering format supported by the `sheetsense` CLI.
@@ -41,7 +42,7 @@ enum OutputFormat {
 /// Header detection mode configured from CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum CliHeaderMode {
-    /// Automatically detect the best header row within the first 5 rows and optional metadata prefix rows.
+    /// Automatically detect the best header row within the first 12 rows and optional metadata prefix rows.
     #[default]
     #[value(name = "auto")]
     Auto,
@@ -78,16 +79,50 @@ impl CliMoveStrategy {
     }
 }
 
+/// Character encoding selection configured from CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum CliEncoding {
+    /// Automatic BOM + strict UTF-8 + GB18030 detection (default).
+    #[default]
+    #[value(name = "auto")]
+    Auto,
+    /// UTF-8 (strips optional BOM).
+    #[value(name = "utf-8", alias = "utf8")]
+    Utf8,
+    /// UTF-16 Little-Endian.
+    #[value(name = "utf-16le", alias = "utf16le")]
+    Utf16Le,
+    /// UTF-16 Big-Endian.
+    #[value(name = "utf-16be", alias = "utf16be")]
+    Utf16Be,
+    /// GB18030 / GBK / GB2312 Chinese encoding.
+    #[value(name = "gb18030", alias = "gbk", alias = "gb2312")]
+    Gb18030,
+}
+
+impl CliEncoding {
+    #[inline]
+    const fn into_io(self) -> TextEncoding {
+        match self {
+            Self::Auto => TextEncoding::Auto,
+            Self::Utf8 => TextEncoding::Utf8,
+            Self::Utf16Le => TextEncoding::Utf16Le,
+            Self::Utf16Be => TextEncoding::Utf16Be,
+            Self::Gb18030 => TextEncoding::Gb18030,
+        }
+    }
+}
+
 /// Command-line tabular diff tool and Git external diff driver powered by SheetSense.
 #[derive(Debug, Parser)]
 #[command(
     name = "sheetsense",
     version,
     about = "Intelligent structural diff tool and Git external diff driver for CSV, TSV, and Excel tables",
-    override_usage = "sheetsense [OPTIONS] <OLD> <NEW>\n       sheetsense diff [OPTIONS] <OLD> <NEW>\n       sheetsense --git [OPTIONS] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>"
+    override_usage = "sheetsense [OPTIONS] <OLD> <NEW>\n       sheetsense diff [OPTIONS] <OLD> <NEW>\n       sheetsense --git [OPTIONS] [--] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>"
 )]
 struct Cli {
-    /// Invoke as a Git external diff driver (`<PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>`).
+    /// Invoke as a Git external diff driver (`<PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>` or unmerged `<PATH>`).
     #[arg(long = "git")]
     git: bool,
 
@@ -105,6 +140,23 @@ struct Cli {
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
 
+    /// Explicit single-byte CSV field delimiter (e.g. `,`, `;`, `|`, `tab` / `\t`).
+    #[arg(short = 'd', long = "delimiter", value_name = "CHAR")]
+    delimiter: Option<String>,
+
+    /// Input character encoding for CSV/TSV files (`auto`, `utf-8`, `utf-16le`, `utf-16be`, `gb18030`/`gbk`).
+    #[arg(
+        long = "encoding",
+        value_enum,
+        default_value_t = CliEncoding::Auto,
+        value_name = "ENCODING"
+    )]
+    encoding: CliEncoding,
+
+    /// Fail with exit code 2 when CSV/TSV input contains invalid byte sequences or truncated UTF-16 code units.
+    #[arg(long = "strict-encoding")]
+    strict_encoding: bool,
+
     /// Explicit primary key column name(s) (repeatable or comma-separated).
     #[arg(
         short = 'k',
@@ -115,7 +167,12 @@ struct Cli {
     primary_keys: Vec<String>,
 
     /// Column name(s) to ignore during key indexing and cell comparison (repeatable or comma-separated).
-    #[arg(long = "ignore-column", value_name = "COL", value_delimiter = ',')]
+    #[arg(
+        short = 'I',
+        long = "ignore-column",
+        value_name = "COL",
+        value_delimiter = ','
+    )]
     ignore_columns: Vec<String>,
 
     /// Header detection strategy (`auto`, `single`, `multi`, `none`).
@@ -148,7 +205,7 @@ struct Cli {
     )]
     move_strategy: CliMoveStrategy,
 
-    /// Treat row order as semantically insignificant (`ordered = false`).
+    /// Treat row/sheet order as semantically insignificant (`ordered = false`).
     #[arg(long = "unordered")]
     unordered: bool,
 
@@ -192,7 +249,7 @@ struct Cli {
     #[arg(long = "exit-code")]
     exit_code: bool,
 
-    /// Positional arguments (`<OLD> <NEW>`, `diff <OLD> <NEW>`, or 7 Git external diff parameters).
+    /// Positional arguments (`<OLD> <NEW>`, `diff <OLD> <NEW>`, or Git external diff parameters).
     #[arg(value_name = "ARGS")]
     args: Vec<OsString>,
 }
@@ -205,12 +262,16 @@ enum InvocationTarget {
         old_path: PathBuf,
         new_path: PathBuf,
     },
-    /// Git external diff driver invocation (`sheetsense --git <PATH> <OLD_FILE> ...`).
+    /// Git external diff driver 7–9 argument invocation (`sheetsense --git <PATH> <OLD_FILE> ...`).
     GitDriver {
         logical_path: PathBuf,
         old_path: Option<PathBuf>,
         new_path: Option<PathBuf>,
+        rename_to: Option<PathBuf>,
+        xfrm_msg: Option<String>,
     },
+    /// Git external diff driver 1-argument invocation on an unmerged conflict path (`* Unmerged path <PATH>`).
+    GitUnmerged { path: PathBuf },
 }
 
 /// Typed CLI error hierarchy.
@@ -233,15 +294,209 @@ enum CliError {
     StdoutWrite(#[source] io::Error),
 }
 
+fn looks_like_git_mode(arg: &OsStr) -> bool {
+    let Some(s) = arg.to_str() else {
+        return false;
+    };
+    if s == "." {
+        return true;
+    }
+    s.len() == 6 && s.bytes().all(|b| (b'0'..=b'7').contains(&b))
+}
+
+/// Pre-processes raw CLI arguments when `--git` is active and `--` was not explicitly supplied so
+/// repository paths starting with `-` (e.g. `-table.csv`) are never misinterpreted as CLI flags (`P1-12`).
+fn preprocess_git_cli_args<I, T>(raw_iter: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let raw: Vec<OsString> = raw_iter.into_iter().map(Into::into).collect();
+    if raw.len() <= 1 {
+        return raw;
+    }
+
+    let mut has_git = false;
+    for arg in &raw[1..] {
+        if arg == "--" {
+            return raw;
+        }
+        if arg == "--git" {
+            has_git = true;
+        }
+    }
+    if !has_git {
+        return raw;
+    }
+
+    const VALUE_LONG_OPTS: &[&str] = &[
+        "--output-format",
+        "--output",
+        "--delimiter",
+        "--encoding",
+        "--primary-key",
+        "--ignore-column",
+        "--header-mode",
+        "--key-row",
+        "--frozen-rows",
+        "--meta-prefix",
+        "--move-strategy",
+        "--epsilon",
+        "--context-rows",
+        "--context-cols",
+        "--sheet",
+    ];
+    const BOOL_LONG_OPTS: &[&str] = &[
+        "--git",
+        "--strict-encoding",
+        "--unordered",
+        "--ignore-whitespace",
+        "--ignore-case",
+        "--all-rows",
+        "--all-cols",
+        "--no-color",
+        "--exit-code",
+        "--help",
+        "--version",
+    ];
+    const VALUE_SHORT_OPTS: &[u8] = b"fodkI";
+
+    let mut opt_args: Vec<OsString> = Vec::with_capacity(raw.len());
+    let mut pos_args: Vec<OsString> = Vec::with_capacity(9);
+    let mut idx = 1usize;
+
+    while idx < raw.len() {
+        let rem = raw.len() - idx;
+        // If `pos_args` is still empty and the next 7 arguments match Git's
+        // `<PATH> <OLD> <HEX> <MODE> <NEW> <HEX> <MODE>` signature, consume those 7 positional
+        // slots directly (even if `<PATH>` is literally named `-f` or `--output`!), while still
+        // allowing trailing CLI flags such as `--no-color` after the 7th slot when direct callers
+        // pass flags at the end!
+        if pos_args.is_empty()
+            && rem >= 7
+            && looks_like_git_mode(&raw[idx + 3])
+            && looks_like_git_mode(&raw[idx + 6])
+        {
+            for k in 0..7 {
+                pos_args.push(raw[idx + k].clone());
+            }
+            idx += 7;
+            continue;
+        }
+
+        let Some(s) = raw[idx].to_str() else {
+            pos_args.push(raw[idx].clone());
+            idx += 1;
+            continue;
+        };
+        if !s.starts_with('-') || s == "-" {
+            pos_args.push(raw[idx].clone());
+            idx += 1;
+            continue;
+        }
+
+        if BOOL_LONG_OPTS.contains(&s) || s == "-h" || s == "-V" {
+            opt_args.push(raw[idx].clone());
+            idx += 1;
+            continue;
+        }
+        if VALUE_LONG_OPTS.contains(&s) {
+            opt_args.push(raw[idx].clone());
+            if let Some(val) = raw.get(idx + 1) {
+                opt_args.push(val.clone());
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if VALUE_LONG_OPTS.iter().any(|opt| {
+            s.strip_prefix(opt)
+                .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            opt_args.push(raw[idx].clone());
+            idx += 1;
+            continue;
+        }
+        if s.len() >= 2 && s.as_bytes()[0] == b'-' && s.as_bytes()[1] != b'-' {
+            let short_ch = s.as_bytes()[1];
+            if VALUE_SHORT_OPTS.contains(&short_ch) {
+                opt_args.push(raw[idx].clone());
+                if s.len() == 2 {
+                    if let Some(val) = raw.get(idx + 1) {
+                        opt_args.push(val.clone());
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+        }
+
+        // Unknown dash-prefixed token (such as `-table.csv` or unmerged `-conflict.csv`):
+        // treat as a positional file path!
+        pos_args.push(raw[idx].clone());
+        idx += 1;
+    }
+
+    if pos_args.is_empty() {
+        return raw;
+    }
+
+    let mut out = Vec::with_capacity(1 + opt_args.len() + 1 + pos_args.len());
+    out.push(raw[0].clone());
+    out.extend(opt_args);
+    out.push(OsString::from("--"));
+    out.extend(pos_args);
+    out
+}
+
+fn parse_cli_delimiter(raw: &str) -> Result<u8, CliError> {
+    match raw {
+        "\\t" | "tab" | "TAB" => Ok(b'\t'),
+        "space" | "SPACE" => Ok(b' '),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b == b'\n' || b == b'\r' || b == b'"' {
+                Err(CliError::Usage(format!(
+                    "invalid `--delimiter` `{raw}`: delimiter cannot be a newline or double quote"
+                )))
+            } else {
+                Ok(b)
+            }
+        }
+        _ => Err(CliError::Usage(format!(
+            "invalid `--delimiter` `{raw}`: expected a single ASCII character (e.g. `,`, `;`, `|`) or `tab` / `\\t`"
+        ))),
+    }
+}
+
 impl Cli {
+    fn parse_from_iter<I, T>(raw_iter: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let normalized = preprocess_git_cli_args(raw_iter);
+        Self::try_parse_from(normalized)
+    }
+
     fn resolve_target(&self) -> Result<InvocationTarget, CliError> {
         if self.git {
-            // Git external diff protocol passes 7 positional arguments:
-            //   <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>
-            // (and up to 9 arguments when Git appends optional `rename-to` and `xfrm-msg`).
+            // Git external diff protocol passes either:
+            // - 1 argument on an unmerged conflict path: `<PATH>`
+            // - 7..=9 arguments: `<PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE> [RENAME_TO] [XFRM_MSG]`
+            if self.args.len() == 1 {
+                return Ok(InvocationTarget::GitUnmerged {
+                    path: PathBuf::from(&self.args[0]),
+                });
+            }
             if !(7..=9).contains(&self.args.len()) {
                 return Err(CliError::Usage(format!(
-                    "`--git` requires 7 Git diff arguments (<PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE> <NEW_HEX> <NEW_MODE>), got {}",
+                    "`--git` requires 7..=9 Git diff arguments (or 1 unmerged `<PATH>`), got {}",
                     self.args.len()
                 )));
             }
@@ -258,11 +513,19 @@ impl Cli {
                     "missing <NEW_FILE> for `--git`".to_string(),
                 ));
             };
+            let rename_to = self.args.get(7).map(PathBuf::from);
+            let xfrm_msg = self
+                .args
+                .get(8)
+                .map(|os| os.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty());
 
             return Ok(InvocationTarget::GitDriver {
                 logical_path: PathBuf::from(logical_arg),
                 old_path: normalize_git_file_arg(old_arg).map(Path::to_path_buf),
                 new_path: normalize_git_file_arg(new_arg).map(Path::to_path_buf),
+                rename_to,
+                xfrm_msg,
             });
         }
 
@@ -342,6 +605,13 @@ impl Cli {
         self.all_cols || self.context_cols.is_none()
     }
 
+    fn resolved_delimiter(&self) -> Result<Option<u8>, CliError> {
+        match self.delimiter.as_deref() {
+            Some(raw) => Ok(Some(parse_cli_delimiter(raw)?)),
+            None => Ok(None),
+        }
+    }
+
     fn validate_options(&self) -> Result<(), CliError> {
         if let Some(eps) = self.epsilon {
             if !eps.is_finite() || eps < 0.0 {
@@ -350,6 +620,7 @@ impl Cli {
                 ));
             }
         }
+        let _ = self.resolved_delimiter()?;
         Ok(())
     }
 }
@@ -445,7 +716,16 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
     cli.validate_options()?;
     let target = cli.resolve_target()?;
 
-    let differ = SheetSense::builder()
+    if let InvocationTarget::GitUnmerged { path } = &target {
+        let msg = format!("* Unmerged path {}", path.display());
+        write_output(&msg, cli.output.as_deref())?;
+        if cli.exit_code {
+            return Ok(ExitCode::from(1));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut differ = SheetSense::builder()
         .header_mode(cli.resolve_header_mode())
         .primary_keys(filter_non_empty(&cli.primary_keys))
         .ignored_columns(filter_non_empty(&cli.ignore_columns))
@@ -457,7 +737,13 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
         .show_unchanged_cols(cli.effective_show_unchanged_cols())
         .ignore_whitespace(cli.ignore_whitespace)
         .ignore_case(cli.ignore_case)
-        .ignore_epsilon(cli.epsilon);
+        .ignore_epsilon(cli.epsilon)
+        .encoding(cli.encoding.into_io())
+        .strict_encoding(cli.strict_encoding);
+
+    if let Some(delim) = cli.resolved_delimiter()? {
+        differ = differ.delimiter(delim);
+    }
 
     let report = match &target {
         InvocationTarget::Standard { old_path, new_path } => differ.diff_paths(
@@ -470,26 +756,50 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
             logical_path,
             old_path,
             new_path,
-        } => differ.diff_paths(
-            Some(logical_path.as_path()),
-            old_path.as_deref(),
-            new_path.as_deref(),
-            cli.sheet.as_deref(),
-        )?,
+            rename_to,
+            ..
+        } => {
+            let hint = rename_to.as_deref().unwrap_or(logical_path.as_path());
+            differ.diff_paths(
+                Some(hint),
+                old_path.as_deref(),
+                new_path.as_deref(),
+                cli.sheet.as_deref(),
+            )?
+        }
+        InvocationTarget::GitUnmerged { .. } => unreachable!(),
     };
 
     let use_color = !cli.no_color && !is_no_color_env_set();
     let mut rendered = render_report(&report, cli.output_format, use_color)?;
 
-    if let InvocationTarget::GitDriver { logical_path, .. } = &target {
-        if cli.output_format == OutputFormat::Ansi && report.has_changes() {
-            let display_path = logical_path.display();
-            let header = if use_color {
-                format!("\x1b[1mdiff --sheetsense {display_path}\x1b[0m")
-            } else {
-                format!("diff --sheetsense {display_path}")
+    let mut has_effective_diff = report.has_changes();
+    if let InvocationTarget::GitDriver {
+        logical_path,
+        rename_to,
+        xfrm_msg,
+        ..
+    } = &target
+    {
+        if rename_to.is_some() {
+            has_effective_diff = true;
+        }
+        if cli.output_format == OutputFormat::Ansi && (report.has_changes() || rename_to.is_some())
+        {
+            let title = match rename_to {
+                Some(dst) => format!("{} -> {}", logical_path.display(), dst.display()),
+                None => format!("{}", logical_path.display()),
             };
-            rendered = if rendered.is_empty() {
+            let mut header = if use_color {
+                format!("\x1b[1mdiff --sheetsense {title}\x1b[0m")
+            } else {
+                format!("diff --sheetsense {title}")
+            };
+            if let Some(xfrm) = xfrm_msg {
+                header.push('\n');
+                header.push_str(xfrm.trim_end());
+            }
+            rendered = if rendered.is_empty() || !report.has_changes() {
                 header
             } else {
                 format!("{header}\n{rendered}")
@@ -499,7 +809,7 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
 
     write_output(&rendered, cli.output.as_deref())?;
 
-    if cli.exit_code && report.has_changes() {
+    if cli.exit_code && has_effective_diff {
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
@@ -507,7 +817,20 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::parse_from_iter(std::env::args_os()) {
+        Ok(c) => c,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            let _ = err.print();
+            return ExitCode::from(2);
+        }
+    };
     match run(&cli) {
         Ok(code) => code,
         Err(err) => {
@@ -523,7 +846,7 @@ mod tests {
 
     #[test]
     fn parses_diff_subcommand_invocation() {
-        let cli = Cli::try_parse_from([
+        let cli = Cli::parse_from_iter([
             "sheetsense",
             "diff",
             "a.csv",
@@ -534,6 +857,11 @@ mod tests {
             "id,sub_id",
             "--ignore-column",
             "updated_at",
+            "-d",
+            ";",
+            "--encoding",
+            "utf-8",
+            "--strict-encoding",
         ])
         .expect("`sheetsense diff a.csv b.csv` should parse");
 
@@ -541,6 +869,9 @@ mod tests {
         assert_eq!(cli.output_format, OutputFormat::Json);
         assert_eq!(cli.primary_keys, vec!["id", "sub_id"]);
         assert_eq!(cli.ignore_columns, vec!["updated_at"]);
+        assert_eq!(cli.resolved_delimiter().expect("delim"), Some(b';'));
+        assert_eq!(cli.encoding, CliEncoding::Utf8);
+        assert!(cli.strict_encoding);
         assert_eq!(
             cli.resolve_target().expect("target should resolve"),
             InvocationTarget::Standard {
@@ -552,7 +883,7 @@ mod tests {
 
     #[test]
     fn parses_direct_shorthand_invocation() {
-        let cli = Cli::try_parse_from(["sheetsense", "a.csv", "b.csv", "-f", "md", "--exit-code"])
+        let cli = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv", "-f", "md", "--exit-code"])
             .expect("`sheetsense a.csv b.csv` should parse");
 
         assert!(!cli.git);
@@ -568,32 +899,94 @@ mod tests {
     }
 
     #[test]
-    fn parses_git_external_diff_driver_modes() {
-        // Modified file
-        let cli_mod = Cli::try_parse_from([
+    fn parses_git_external_diff_driver_modes_including_dash_prefix_and_unmerged() {
+        // Dash-prefixed file `-table.csv` without explicit `--`!
+        let cli_dash = Cli::parse_from_iter([
             "sheetsense",
             "--git",
-            "path/to/item.csv",
+            "-f",
+            "csv",
+            "-table.csv",
             "/tmp/old_blob",
             "abc1234",
             "100644",
-            "path/to/item.csv",
+            "-table.csv",
             "def5678",
             "100644",
         ])
-        .expect("`--git` modified invocation should parse");
+        .expect("`--git` dash-prefixed path should parse cleanly");
 
         assert_eq!(
-            cli_mod.resolve_target().expect("git target should resolve"),
+            cli_dash.resolve_target().expect("git dash target"),
             InvocationTarget::GitDriver {
-                logical_path: PathBuf::from("path/to/item.csv"),
+                logical_path: PathBuf::from("-table.csv"),
                 old_path: Some(PathBuf::from("/tmp/old_blob")),
-                new_path: Some(PathBuf::from("path/to/item.csv")),
+                new_path: Some(PathBuf::from("-table.csv")),
+                rename_to: None,
+                xfrm_msg: None,
+            }
+        );
+
+        // Even a file literally named `-f` in 7-arg Git mode is protected by the Git mode signature!
+        let cli_flag_named = Cli::parse_from_iter([
+            "sheetsense",
+            "--git",
+            "-f",
+            "csv",
+            "-f",
+            "/tmp/old_blob",
+            "abc1234",
+            "100644",
+            "-f",
+            "def5678",
+            "100644",
+        ])
+        .expect("`--git` path named `-f` should parse cleanly");
+        assert!(matches!(
+            cli_flag_named.resolve_target().expect("git -f target"),
+            InvocationTarget::GitDriver { ref logical_path, .. } if logical_path == Path::new("-f")
+        ));
+
+        // 1-argument unmerged conflict path (`git diff --ext-diff -- x.csv`)
+        let cli_unmerged = Cli::parse_from_iter(["sheetsense", "--git", "-f", "csv", "-x.csv"])
+            .expect("`--git` 1-arg unmerged path should parse");
+        assert_eq!(
+            cli_unmerged.resolve_target().expect("unmerged target"),
+            InvocationTarget::GitUnmerged {
+                path: PathBuf::from("-x.csv"),
+            }
+        );
+
+        // 9-argument rename invocation
+        let cli_ren = Cli::parse_from_iter([
+            "sheetsense",
+            "--git",
+            "old.csv",
+            "/tmp/old_blob",
+            "abc1234",
+            "100644",
+            "new.csv",
+            "abc1234",
+            "100644",
+            "new.csv",
+            "similarity index 100%\nrename from old.csv\nrename to new.csv\n",
+        ])
+        .expect("`--git` 9-arg rename invocation should parse");
+        assert_eq!(
+            cli_ren.resolve_target().expect("git rename target"),
+            InvocationTarget::GitDriver {
+                logical_path: PathBuf::from("old.csv"),
+                old_path: Some(PathBuf::from("/tmp/old_blob")),
+                new_path: Some(PathBuf::from("new.csv")),
+                rename_to: Some(PathBuf::from("new.csv")),
+                xfrm_msg: Some(
+                    "similarity index 100%\nrename from old.csv\nrename to new.csv\n".to_string()
+                ),
             }
         );
 
         // Newly added file (`/dev/null` on Unix)
-        let cli_add = Cli::try_parse_from([
+        let cli_add = Cli::parse_from_iter([
             "sheetsense",
             "--git",
             "config/items.xlsx",
@@ -612,11 +1005,13 @@ mod tests {
                 logical_path: PathBuf::from("config/items.xlsx"),
                 old_path: None,
                 new_path: Some(PathBuf::from("/tmp/new_xlsx_blob")),
+                rename_to: None,
+                xfrm_msg: None,
             }
         );
 
         // Deleted file (`NUL` on Windows)
-        let cli_del = Cli::try_parse_from([
+        let cli_del = Cli::parse_from_iter([
             "sheetsense",
             "--git",
             "config/old.csv",
@@ -635,6 +1030,8 @@ mod tests {
                 logical_path: PathBuf::from("config/old.csv"),
                 old_path: Some(PathBuf::from("/tmp/old_csv_blob")),
                 new_path: None,
+                rename_to: None,
+                xfrm_msg: None,
             }
         );
     }
@@ -652,12 +1049,12 @@ mod tests {
             ("highlighter", OutputFormat::Csv),
             ("tsv", OutputFormat::Tsv),
         ] {
-            let cli = Cli::try_parse_from(["sheetsense", "a.csv", "b.csv", "-f", raw])
+            let cli = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv", "-f", raw])
                 .expect("format alias should parse");
             assert_eq!(cli.output_format, expected);
         }
 
-        let auto_cli = Cli::try_parse_from(["sheetsense", "a.csv", "b.csv"])
+        let auto_cli = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv"])
             .expect("default auto header mode");
         assert_eq!(
             auto_cli.resolve_header_mode(),
@@ -667,7 +1064,7 @@ mod tests {
         );
         assert!(auto_cli.effective_show_unchanged_cols());
 
-        let multi_cli = Cli::try_parse_from([
+        let multi_cli = Cli::parse_from_iter([
             "sheetsense",
             "diff",
             "a.csv",
@@ -722,19 +1119,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_positional_counts_and_negative_epsilon() {
-        let empty = Cli::try_parse_from(["sheetsense"]).expect("clap parse succeeds");
+    fn rejects_invalid_positional_counts_delimiters_and_negative_epsilon() {
+        let empty = Cli::parse_from_iter(["sheetsense"]).expect("clap parse succeeds");
         assert!(empty.resolve_target().is_err());
 
-        let missing_new = Cli::try_parse_from(["sheetsense", "diff"]).expect("clap parse succeeds");
+        let missing_new =
+            Cli::parse_from_iter(["sheetsense", "diff"]).expect("clap parse succeeds");
         assert!(missing_new.resolve_target().is_err());
 
-        let bad_git = Cli::try_parse_from(["sheetsense", "--git", "only_three", "a", "b"])
+        let bad_git = Cli::parse_from_iter(["sheetsense", "--git", "only_three", "a", "b"])
             .expect("clap parse succeeds");
         assert!(bad_git.resolve_target().is_err());
 
-        let neg_eps = Cli::try_parse_from(["sheetsense", "a.csv", "b.csv", "--epsilon=-0.5"])
+        let neg_eps = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv", "--epsilon=-0.5"])
             .expect("clap parse succeeds");
         assert!(neg_eps.validate_options().is_err());
+
+        let bad_delim = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv", "-d", "::"])
+            .expect("clap parse succeeds");
+        assert!(bad_delim.validate_options().is_err());
     }
 }

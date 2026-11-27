@@ -8,6 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::folding::{
     compute_collision_free_arrow, compute_visible_cols, compute_visible_rows, VisibleItem,
 };
+use crate::highlighter::classify_meta_header_marker;
 
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_DIM: &str = "\x1b[2m";
@@ -168,8 +169,8 @@ impl CellContent {
 }
 
 /// Sanitizes inline control characters (`\r\n` / `\r` / `\n` -> `'↵'`, `\t` -> two spaces,
-/// stripping other C0/C1 control codes) so single-line row borders never wrap or jump mid-cell.
-fn sanitize_inline_text(raw: &str) -> Cow<'_, str> {
+/// stripping other C0/C1 control codes) so single-line row borders and banners never wrap or jump.
+pub fn sanitize_inline_text(raw: &str) -> Cow<'_, str> {
     if !raw.chars().any(char::is_control) {
         return Cow::Borrowed(raw);
     }
@@ -192,6 +193,51 @@ fn sanitize_inline_text(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Truncates already-sanitized text in $O(L)$ time so its visual width is `<= budget`.
+fn truncate_sanitized_to_budget(sanitized: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(budget.min(256).saturating_mul(4));
+    let mut committed_w = 0usize;
+    let mut tail_start = 0usize;
+    let mut prev_was_zwj = false;
+
+    for ch in sanitized.chars() {
+        let standalone_additive =
+            !prev_was_zwj && (ch.is_ascii() || ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        if standalone_additive {
+            if tail_start < out.len() {
+                committed_w =
+                    committed_w.saturating_add(UnicodeWidthStr::width(&out[tail_start..]));
+            }
+            let ch_w = if ch.is_ascii() {
+                UnicodeWidthChar::width(ch).unwrap_or(0)
+            } else {
+                2
+            };
+            if committed_w.saturating_add(ch_w) > budget {
+                break;
+            }
+            out.push(ch);
+            committed_w += ch_w;
+            tail_start = out.len();
+            prev_was_zwj = false;
+        } else {
+            let prev_len = out.len();
+            out.push(ch);
+            let tail_w = UnicodeWidthStr::width(&out[tail_start..]);
+            if committed_w.saturating_add(tail_w) > budget {
+                out.truncate(prev_len);
+                break;
+            }
+            prev_was_zwj = ch == '\u{200d}';
+        }
+    }
+
+    out
+}
+
 /// Pads or truncates `text` (using `'…'` of width 1 when `width > target_width`) so that
 /// `UnicodeWidthStr::width(&result) == target_width` holds unconditionally for every cell,
 /// including double-width CJK ideographs, fullwidth punctuation, and wide emoji.
@@ -201,45 +247,27 @@ pub fn pad_or_truncate_visual(text: &str, target_width: usize) -> String {
     }
 
     let sanitized = sanitize_inline_text(text);
-    let current_width = UnicodeWidthStr::width(sanitized.as_ref());
-    if current_width <= target_width {
-        let pad = target_width - current_width;
-        let mut out = String::with_capacity(sanitized.len().saturating_add(pad));
-        out.push_str(sanitized.as_ref());
-        for _ in 0..pad {
-            out.push(' ');
+    // Fast short-circuit when total byte length cannot possibly exceed `target_width` (even if every
+    // 3-byte codepoint had width 2, `len < target_width` implies `width <= len <= target_width`),
+    // or measure once when short enough.
+    if sanitized.len() <= target_width.saturating_mul(4).saturating_add(16) {
+        let current_width = UnicodeWidthStr::width(sanitized.as_ref());
+        if current_width <= target_width {
+            let pad = target_width - current_width;
+            let mut out = String::with_capacity(sanitized.len().saturating_add(pad));
+            out.push_str(sanitized.as_ref());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            return out;
         }
-        return out;
     }
 
     if target_width == 1 {
         return "…".to_string();
     }
 
-    let budget = target_width - 1;
-    let mut out = String::with_capacity(target_width.saturating_mul(4));
-    let mut used = 0usize;
-
-    for ch in sanitized.chars() {
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if ch.is_ascii() {
-            if used.saturating_add(ch_w) > budget {
-                break;
-            }
-            out.push(ch);
-            used += ch_w;
-        } else {
-            let prev_len = out.len();
-            out.push(ch);
-            let candidate_w = UnicodeWidthStr::width(out.as_str());
-            if candidate_w > budget {
-                out.truncate(prev_len);
-                break;
-            }
-            used = candidate_w;
-        }
-    }
-
+    let mut out = truncate_sanitized_to_budget(sanitized.as_ref(), target_width - 1);
     out.push('…');
     let final_w = UnicodeWidthStr::width(out.as_str());
     let pad = target_width.saturating_sub(final_w);
@@ -249,42 +277,21 @@ pub fn pad_or_truncate_visual(text: &str, target_width: usize) -> String {
     out
 }
 
-fn truncate_visual_unpadded(text: &str, max_width: usize) -> String {
+pub(crate) fn truncate_visual_unpadded(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
     let sanitized = sanitize_inline_text(text);
-    if UnicodeWidthStr::width(sanitized.as_ref()) <= max_width {
+    if sanitized.len() <= max_width.saturating_mul(4).saturating_add(16)
+        && UnicodeWidthStr::width(sanitized.as_ref()) <= max_width
+    {
         return sanitized.into_owned();
     }
     if max_width == 1 {
         return "…".to_string();
     }
 
-    let budget = max_width - 1;
-    let mut out = String::with_capacity(max_width.saturating_mul(4));
-    let mut used = 0usize;
-
-    for ch in sanitized.chars() {
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if ch.is_ascii() {
-            if used.saturating_add(ch_w) > budget {
-                break;
-            }
-            out.push(ch);
-            used += ch_w;
-        } else {
-            let prev_len = out.len();
-            out.push(ch);
-            let candidate_w = UnicodeWidthStr::width(out.as_str());
-            if candidate_w > budget {
-                out.truncate(prev_len);
-                break;
-            }
-            used = candidate_w;
-        }
-    }
-
+    let mut out = truncate_sanitized_to_budget(sanitized.as_ref(), max_width - 1);
     out.push('…');
     out
 }
@@ -338,14 +345,32 @@ pub fn render_ansi_with_options(
         return String::new();
     }
 
+    let eff_min = ansi_opts.min_col_width.max(1);
+    let eff_max = ansi_opts.max_col_width.max(eff_min);
+
+    // P2-05: Early lower-bound check before allocating `logical_rows` when the column count alone
+    // guarantees that the bordered table exceeds `max_total_width`.
+    let min_box_width = vis_cols
+        .len()
+        .saturating_add(1)
+        .saturating_mul(eff_min.saturating_add(3))
+        .saturating_add(1);
+    if ansi_opts.max_total_width > 0 && min_box_width > ansi_opts.max_total_width {
+        return render_compact_streaming(
+            diff,
+            &vis_cols,
+            &vis_rows,
+            has_col_schema_change,
+            &arrow,
+            ansi_opts,
+        );
+    }
+
     let logical_rows =
         build_logical_rows(diff, &vis_cols, &vis_rows, has_col_schema_change, &arrow);
     if logical_rows.is_empty() {
         return String::new();
     }
-
-    let eff_min = ansi_opts.min_col_width.max(1);
-    let eff_max = ansi_opts.max_col_width.max(eff_min);
 
     let tag_col_width = logical_rows
         .iter()
@@ -393,7 +418,7 @@ pub fn render_ansi_with_options(
         .iter()
         .fold(1usize, |acc, &w| acc.saturating_add(w).saturating_add(3));
 
-    if total_visual_width > ansi_opts.max_total_width {
+    if ansi_opts.max_total_width > 0 && total_visual_width > ansi_opts.max_total_width {
         render_compact_streaming(
             diff,
             &vis_cols,
@@ -527,11 +552,16 @@ fn build_logical_rows(
                         };
                         cells.push(cell);
                     }
+                    let hdr_tag = if is_key_row {
+                        "@@".to_string()
+                    } else {
+                        classify_meta_header_marker(row, arrow)
+                    };
                     out.push(LogicalRow {
                         band: RowBand::Header,
                         is_elided: false,
                         tag: CellContent::Single {
-                            text: "@@".to_string(),
+                            text: hdr_tag,
                             tone: CellTone::HeaderOrMoved,
                         },
                         cells,
@@ -693,6 +723,14 @@ fn build_data_row_tag(row: &RowDiff, arrow: &str) -> (CellContent, CellTone) {
                     },
                     CellTone::HeaderOrMoved,
                 )
+            } else if row.cells.iter().any(|c| matches!(c, CellDiff::Inserted(_))) {
+                (
+                    CellContent::Single {
+                        text: "+".to_string(),
+                        tone: CellTone::Added,
+                    },
+                    CellTone::Plain,
+                )
             } else {
                 (
                     CellContent::Single {
@@ -809,6 +847,62 @@ fn append_box_row(
     out.push('\n');
 }
 
+fn push_compact_banner(
+    out: &mut String,
+    banner: &str,
+    tone: CellTone,
+    max_total_width: usize,
+    color: bool,
+) {
+    let fitted = if max_total_width > 0 {
+        Cow::Owned(truncate_visual_unpadded(banner, max_total_width))
+    } else {
+        Cow::Borrowed(banner)
+    };
+    if color {
+        out.push_str(&wrap_ansi(fitted.as_ref(), tone));
+    } else {
+        out.push_str(fitted.as_ref());
+    }
+    out.push('\n');
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_compact_kv(
+    out: &mut String,
+    label: &str,
+    label_width: usize,
+    cell: &CellContent,
+    arrow: &str,
+    val_max_width: usize,
+    max_total_width: usize,
+    color: bool,
+) {
+    if max_total_width > 0 && max_total_width < 10 {
+        let plain_val = cell.plain_text(arrow);
+        let raw_line = format!("{label}:{plain_val}");
+        let fitted = truncate_visual_unpadded(&raw_line, max_total_width);
+        let tone = match cell {
+            CellContent::Single { tone, .. } => *tone,
+            CellContent::Transition { .. } => CellTone::Modified,
+        };
+        if color && !fitted.is_empty() {
+            out.push_str(&wrap_ansi(&fitted, tone));
+        } else {
+            out.push_str(&fitted);
+        }
+        out.push('\n');
+        return;
+    }
+
+    let padded_label = pad_or_truncate_visual(label, label_width);
+    out.push_str("  ");
+    out.push_str(&padded_label);
+    out.push_str(" : ");
+    out.push_str(&cell.render_compact(arrow, val_max_width, color));
+    out.push('\n');
+}
+
 fn render_compact_streaming(
     diff: &StructuredDiff,
     vis_cols: &[VisibleItem],
@@ -820,8 +914,13 @@ fn render_compact_streaming(
     let color = ansi_opts.color;
     let eff_min = ansi_opts.min_col_width.max(1);
     let eff_max = ansi_opts.max_col_width.max(eff_min);
+    let max_total = ansi_opts.max_total_width;
 
-    let label_cap = (ansi_opts.max_total_width / 3).max(eff_min).min(eff_max);
+    let label_cap = if max_total == 0 {
+        eff_max
+    } else {
+        ((max_total.saturating_sub(6)) / 2).max(1).min(eff_max)
+    };
     let col_labels: Vec<String> = vis_cols
         .iter()
         .map(|item| match item {
@@ -841,16 +940,16 @@ fn render_compact_streaming(
         .map(|s| UnicodeWidthStr::width(s.as_str()))
         .max()
         .unwrap_or(eff_min)
-        .max(eff_min)
+        .max(eff_min.min(label_cap))
         .min(label_cap);
 
     // Prefix before value is `"  " + padded_label + " : "` -> `label_width + 5` visual cols.
     let prefix_visual = label_width.saturating_add(5);
-    let val_max_width = ansi_opts
-        .max_total_width
-        .saturating_sub(prefix_visual)
-        .max(4)
-        .min(eff_max);
+    let val_max_width = if max_total == 0 {
+        eff_max
+    } else {
+        max_total.saturating_sub(prefix_visual).max(1).min(eff_max)
+    };
 
     let has_non_header_vis_rows = vis_rows.iter().any(|item| match item {
         VisibleItem::Elided { .. } => true,
@@ -863,13 +962,13 @@ fn render_compact_streaming(
     let mut out = String::new();
 
     if has_col_schema_change {
-        let banner = "── [!] Schema ──";
-        if color {
-            out.push_str(&wrap_ansi(banner, CellTone::HeaderOrMoved));
-        } else {
-            out.push_str(banner);
-        }
-        out.push('\n');
+        push_compact_banner(
+            &mut out,
+            "── [!] Schema ──",
+            CellTone::HeaderOrMoved,
+            max_total,
+            color,
+        );
 
         for (vis_idx, col_item) in vis_cols.iter().enumerate() {
             let VisibleItem::Index(c_idx) = col_item else {
@@ -880,12 +979,16 @@ fn render_compact_streaming(
             };
             let marker = build_schema_cell(col);
             let label = col_labels.get(vis_idx).map_or("", String::as_str);
-            let padded_label = pad_or_truncate_visual(label, label_width);
-            out.push_str("  ");
-            out.push_str(&padded_label);
-            out.push_str(" : ");
-            out.push_str(&marker.render_compact(arrow, val_max_width, color));
-            out.push('\n');
+            push_compact_kv(
+                &mut out,
+                label,
+                label_width,
+                &marker,
+                arrow,
+                val_max_width,
+                max_total,
+                color,
+            );
         }
     }
 
@@ -893,12 +996,7 @@ fn render_compact_streaming(
         match row_item {
             VisibleItem::Elided { skipped } => {
                 let line = format!("── ... ({skipped} unchanged rows) ──");
-                if color {
-                    out.push_str(&wrap_ansi(&line, CellTone::Dim));
-                } else {
-                    out.push_str(&line);
-                }
-                out.push('\n');
+                push_compact_banner(&mut out, &line, CellTone::Dim, max_total, color);
             }
             VisibleItem::Index(r_idx) => {
                 let Some(row) = diff.rows.get(*r_idx) else {
@@ -912,20 +1010,22 @@ fn render_compact_streaming(
                     if is_key_row && !row.has_changes() && has_non_header_vis_rows {
                         continue;
                     }
-                    let banner = format!("── [@@ Header #{}] ──", r_idx + 1);
-                    if color {
-                        out.push_str(&wrap_ansi(&banner, CellTone::HeaderOrMoved));
+                    let hdr_tag = if is_key_row {
+                        "@@".to_string()
                     } else {
-                        out.push_str(&banner);
-                    }
-                    out.push('\n');
+                        classify_meta_header_marker(row, arrow)
+                    };
+                    let banner = format!("── [{hdr_tag} Header #{}] ──", r_idx + 1);
+                    push_compact_banner(
+                        &mut out,
+                        &banner,
+                        CellTone::HeaderOrMoved,
+                        max_total,
+                        color,
+                    );
 
                     for (vis_idx, col_item) in vis_cols.iter().enumerate() {
                         let label = col_labels.get(vis_idx).map_or("", String::as_str);
-                        let padded_label = pad_or_truncate_visual(label, label_width);
-                        out.push_str("  ");
-                        out.push_str(&padded_label);
-                        out.push_str(" : ");
                         let cell = match col_item {
                             VisibleItem::Elided { skipped } => CellContent::Single {
                                 text: format!("({skipped} unchanged cols)"),
@@ -937,8 +1037,16 @@ fn render_compact_streaming(
                                 is_key_row,
                             ),
                         };
-                        out.push_str(&cell.render_compact(arrow, val_max_width, color));
-                        out.push('\n');
+                        push_compact_kv(
+                            &mut out,
+                            label,
+                            label_width,
+                            &cell,
+                            arrow,
+                            val_max_width,
+                            max_total,
+                            color,
+                        );
                     }
                 } else {
                     let (tag_content, row_base_tone) = build_data_row_tag(row, arrow);
@@ -961,19 +1069,10 @@ fn render_compact_streaming(
                     } else {
                         format!("── [{tag_str} Row {coord}] ──")
                     };
-                    if color {
-                        out.push_str(&wrap_ansi(&banner, banner_tone));
-                    } else {
-                        out.push_str(&banner);
-                    }
-                    out.push('\n');
+                    push_compact_banner(&mut out, &banner, banner_tone, max_total, color);
 
                     for (vis_idx, col_item) in vis_cols.iter().enumerate() {
                         let label = col_labels.get(vis_idx).map_or("", String::as_str);
-                        let padded_label = pad_or_truncate_visual(label, label_width);
-                        out.push_str("  ");
-                        out.push_str(&padded_label);
-                        out.push_str(" : ");
                         let cell = match col_item {
                             VisibleItem::Elided { skipped } => CellContent::Single {
                                 text: format!("({skipped} unchanged cols)"),
@@ -985,8 +1084,16 @@ fn render_compact_streaming(
                                 build_data_cell(row.cells.get(*c_idx), row_base_tone, col_moved)
                             }
                         };
-                        out.push_str(&cell.render_compact(arrow, val_max_width, color));
-                        out.push('\n');
+                        push_compact_kv(
+                            &mut out,
+                            label,
+                            label_width,
+                            &cell,
+                            arrow,
+                            val_max_width,
+                            max_total,
+                            color,
+                        );
                     }
                 }
             }
@@ -1101,9 +1208,9 @@ mod tests {
             ],
             &["1", "精钢剑", "精良", "18", "新手村铁匠铺打造的基础铁剑", "5%"],
             &["2", "🔥赤焰刀 Lv1->Lv2", "稀有", "45", "附带火焰伤害\r\n\t可进阶武器", "10%"],
-            &["4", "银枪", "精良", "28", "保持不变的第一把长枪", "8%"],
-            &["5", "金弓", "史诗", "52", "保持不变的第二把长弓", "12%"],
-            &["6", "圣盾", "传说", "15", "保持不变的第三面盾牌", "0%"],
+            &["4", "银枪", "精良", "28", "保持不变的第一把长枪", ""],
+            &["5", "金弓", "史诗", "52", "保持不变的第二把长弓", ""],
+            &["6", "圣盾", "传说", "15", "保持不变的第三面盾牌", ""],
             &["8", "✨星辰法杖", "传说", "88", "全新新增的魔法武器", "20%"],
         ]);
 

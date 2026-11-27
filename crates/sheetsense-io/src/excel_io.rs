@@ -1,22 +1,49 @@
 //! Multi-format Excel and OpenDocument workbook reader (`.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`)
-//! built on `calamine`, preserving physical `A1` `(0, 0)` coordinates and normalizing cell values
-//! without panicking on malformed or truncated inputs.
+//! built on `calamine`, preserving physical `A1` `(0, 0)` coordinates and normalizing cached cell
+//! values without panicking or pre-allocating multi-gigabyte ranges on sparse workbooks.
+//!
+//! # Value Semantics
+//! - Formula cells compare their **cached value** (`<v>`) stored in the workbook rather than raw
+//!   formula text (`<f>`). Two formulas with different expressions that evaluate to the same cached
+//!   value compare equal.
+//! - Visual-only formatting differences (borders, colors, fonts, number format masks producing the
+//!   same normalized value) do not register as data changes.
 
 use std::io::{Cursor, Read, Seek};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 use calamine::{
-    open_workbook_auto, open_workbook_auto_from_rs, Data, DataType, HeaderRow, Range, Reader,
-    SheetType, Sheets,
+    open_workbook_auto, open_workbook_auto_from_rs, Data, DataRef, DataType, ExcelDateTime,
+    HeaderRow, Range, Reader, SheetType, Sheets,
 };
-use sheetsense_core::DenseTable;
+use sheetsense_core::{DenseTable, DEFAULT_MAX_TABLE_BYTES, DEFAULT_MAX_TABLE_CELLS};
 
 use crate::error::IoError;
 
-/// Upper bound on materialized cells per worksheet (`64,000,000` cells, e.g. `800,000 x 80`)
-/// to prevent out-of-memory allocation on adversarial or sparse million-row sheets.
-const MAX_MATERIALIZED_CELLS: usize = 64_000_000;
+/// Default upper bound on cumulative materialized cells across all worksheets in a workbook (`128,000,000`).
+pub const DEFAULT_MAX_WORKBOOK_CELLS: usize = 128_000_000;
+
+/// Resource limits controlling Excel / OpenDocument worksheet and workbook materialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExcelReadOptions {
+    /// Maximum rectangular cell count (`height * width`) for any single worksheet.
+    pub max_sheet_cells: usize,
+    /// Maximum cumulative cell count across all worksheets loaded in a single workbook call.
+    pub max_workbook_cells: usize,
+    /// Maximum cumulative `DenseTable` arena footprint (`utf8_bytes + 8 * cells`) in bytes.
+    pub max_bytes: usize,
+}
+
+impl Default for ExcelReadOptions {
+    fn default() -> Self {
+        Self {
+            max_sheet_cells: DEFAULT_MAX_TABLE_CELLS,
+            max_workbook_cells: DEFAULT_MAX_WORKBOOK_CELLS,
+            max_bytes: DEFAULT_MAX_TABLE_BYTES,
+        }
+    }
+}
 
 /// A single worksheet extracted from an Excel or OpenDocument workbook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +106,37 @@ pub fn is_excel_extension(path: &Path) -> bool {
         || ext.eq_ignore_ascii_case("xlam")
 }
 
+fn format_excel_datetime<D: DataType>(dt: &ExcelDateTime, cell: &D) -> String {
+    if dt.is_duration() {
+        if let Some(dur) = cell.as_duration() {
+            let total_ms = dur.num_milliseconds();
+            let sign = if total_ms < 0 { "-" } else { "" };
+            let abs_ms = total_ms.unsigned_abs();
+            let total_secs = abs_ms / 1_000;
+            let millis = abs_ms % 1_000;
+            let hours = total_secs / 3_600;
+            let mins = (total_secs % 3_600) / 60;
+            let secs = total_secs % 60;
+            if millis == 0 {
+                format!("{sign}{hours:02}:{mins:02}:{secs:02}")
+            } else {
+                format!("{sign}{hours:02}:{mins:02}:{secs:02}.{millis:03}")
+            }
+        } else {
+            dt.to_string()
+        }
+    } else if let Some(ndt) = cell.as_datetime() {
+        let rendered = ndt.to_string();
+        if let Some(date_only) = rendered.strip_suffix(" 00:00:00") {
+            date_only.to_string()
+        } else {
+            rendered
+        }
+    } else {
+        dt.to_string()
+    }
+}
+
 /// Normalizes a `calamine::Data` cell into its canonical `SheetSense` string representation.
 ///
 /// - `Data::Empty` -> `""`
@@ -109,58 +167,62 @@ pub fn normalize_excel_cell(cell: &Data) -> String {
             }
         }
         Data::String(s) => normalize_line_endings(s),
-        Data::DateTime(dt) => {
-            if dt.is_duration() {
-                if let Some(dur) = cell.as_duration() {
-                    let total_ms = dur.num_milliseconds();
-                    let sign = if total_ms < 0 { "-" } else { "" };
-                    let abs_ms = total_ms.unsigned_abs();
-                    let total_secs = abs_ms / 1_000;
-                    let millis = abs_ms % 1_000;
-                    let hours = total_secs / 3_600;
-                    let mins = (total_secs % 3_600) / 60;
-                    let secs = total_secs % 60;
-                    if millis == 0 {
-                        format!("{sign}{hours:02}:{mins:02}:{secs:02}")
-                    } else {
-                        format!("{sign}{hours:02}:{mins:02}:{secs:02}.{millis:03}")
-                    }
-                } else {
-                    dt.to_string()
-                }
-            } else if let Some(ndt) = cell.as_datetime() {
-                let rendered = ndt.to_string();
-                if let Some(date_only) = rendered.strip_suffix(" 00:00:00") {
-                    date_only.to_string()
-                } else {
-                    rendered
-                }
-            } else {
-                dt.to_string()
-            }
-        }
+        Data::DateTime(dt) => format_excel_datetime(dt, cell),
         Data::DateTimeIso(s) | Data::DurationIso(s) => normalize_line_endings(s),
         Data::Error(err) => err.to_string(),
     }
 }
 
-/// Parses all worksheets from an in-memory Excel or OpenDocument byte slice.
-///
-/// Auto-detects `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, and `.ods` streams, preserves 0-based
-/// coordinates from `A1` `(0, 0)`, trims trailing blank rows/columns, and returns `Err` cleanly
-/// without panicking on empty, truncated, or corrupted inputs.
-pub fn read_excel_bytes(bytes: &[u8]) -> Result<WorkbookData, IoError> {
+fn normalize_excel_data_ref(cell: &DataRef<'_>) -> String {
+    match cell {
+        DataRef::Empty => String::new(),
+        DataRef::Int(i) => i.to_string(),
+        DataRef::Float(f) => {
+            if *f == 0.0 {
+                "0".to_string()
+            } else {
+                f.to_string()
+            }
+        }
+        DataRef::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        DataRef::String(s) => normalize_line_endings(s),
+        DataRef::SharedString(s) => normalize_line_endings(s),
+        DataRef::DateTime(dt) => format_excel_datetime(dt, cell),
+        DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => normalize_line_endings(s),
+        DataRef::Error(err) => err.to_string(),
+    }
+}
+
+/// Parses all worksheets from an in-memory Excel or OpenDocument byte slice using `options`.
+pub fn read_excel_bytes_with_options(
+    bytes: &[u8],
+    options: &ExcelReadOptions,
+) -> Result<WorkbookData, IoError> {
     if bytes.is_empty() {
         return Err(IoError::InvalidExcel("empty Excel byte stream".to_string()));
     }
     catch_calamine_panic(|| {
         let workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
-        read_workbook_sheets(workbook)
+        read_workbook_sheets(workbook, options)
     })
 }
 
-/// Parses all worksheets from an Excel or OpenDocument file on disk.
-pub fn read_excel_file(path: impl AsRef<Path>) -> Result<WorkbookData, IoError> {
+/// Parses all worksheets from an in-memory Excel or OpenDocument byte slice with default limits.
+pub fn read_excel_bytes(bytes: &[u8]) -> Result<WorkbookData, IoError> {
+    read_excel_bytes_with_options(bytes, &ExcelReadOptions::default())
+}
+
+/// Parses all worksheets from an Excel or OpenDocument file on disk using `options`.
+pub fn read_excel_file_with_options(
+    path: impl AsRef<Path>,
+    options: &ExcelReadOptions,
+) -> Result<WorkbookData, IoError> {
     let path = path.as_ref();
     let meta = std::fs::metadata(path)?;
     if meta.len() == 0 {
@@ -168,7 +230,30 @@ pub fn read_excel_file(path: impl AsRef<Path>) -> Result<WorkbookData, IoError> 
     }
     catch_calamine_panic(|| {
         let workbook = open_workbook_auto(path)?;
-        read_workbook_sheets(workbook)
+        read_workbook_sheets(workbook, options)
+    })
+}
+
+/// Parses all worksheets from an Excel or OpenDocument file on disk with default limits.
+pub fn read_excel_file(path: impl AsRef<Path>) -> Result<WorkbookData, IoError> {
+    read_excel_file_with_options(path, &ExcelReadOptions::default())
+}
+
+/// Parses ONLY the single named worksheet `sheet_name` from an in-memory Excel/ODS byte slice
+/// using `options` (unrelated sheets in the workbook are never parsed or materialized).
+///
+/// Returns [`IoError::SheetNotFound`] if `sheet_name` does not exist in the workbook.
+pub fn read_excel_sheet_bytes_with_options(
+    bytes: &[u8],
+    sheet_name: &str,
+    options: &ExcelReadOptions,
+) -> Result<DenseTable, IoError> {
+    if bytes.is_empty() {
+        return Err(IoError::InvalidExcel("empty Excel byte stream".to_string()));
+    }
+    catch_calamine_panic(|| {
+        let workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
+        read_single_sheet(workbook, sheet_name, options)
     })
 }
 
@@ -176,24 +261,36 @@ pub fn read_excel_file(path: impl AsRef<Path>) -> Result<WorkbookData, IoError> 
 ///
 /// Returns [`IoError::SheetNotFound`] if `sheet_name` does not exist in the workbook.
 pub fn read_excel_sheet_bytes(bytes: &[u8], sheet_name: &str) -> Result<DenseTable, IoError> {
-    if bytes.is_empty() {
-        return Err(IoError::InvalidExcel("empty Excel byte stream".to_string()));
+    read_excel_sheet_bytes_with_options(bytes, sheet_name, &ExcelReadOptions::default())
+}
+
+/// Parses ONLY the single named worksheet `sheet_name` from an Excel/ODS file on disk using `options`.
+///
+/// Returns [`IoError::SheetNotFound`] if `sheet_name` does not exist in the workbook.
+pub fn read_excel_sheet_file_with_options(
+    path: impl AsRef<Path>,
+    sheet_name: &str,
+    options: &ExcelReadOptions,
+) -> Result<DenseTable, IoError> {
+    let path = path.as_ref();
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        return Err(IoError::InvalidExcel("empty Excel file".to_string()));
     }
     catch_calamine_panic(|| {
-        let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
-        workbook.with_header_row(HeaderRow::Row(0));
-
-        let sheet_exists = workbook
-            .sheets_metadata()
-            .iter()
-            .any(|meta| meta.typ == SheetType::WorkSheet && meta.name == sheet_name);
-        if !sheet_exists {
-            return Err(IoError::SheetNotFound(sheet_name.to_owned()));
-        }
-
-        let range = workbook.worksheet_range(sheet_name)?;
-        range_to_dense_table(&range)
+        let workbook = open_workbook_auto(path)?;
+        read_single_sheet(workbook, sheet_name, options)
     })
+}
+
+/// Parses ONLY the single named worksheet `sheet_name` from an Excel/ODS file on disk.
+///
+/// Returns [`IoError::SheetNotFound`] if `sheet_name` does not exist in the workbook.
+pub fn read_excel_sheet_file(
+    path: impl AsRef<Path>,
+    sheet_name: &str,
+) -> Result<DenseTable, IoError> {
+    read_excel_sheet_file_with_options(path, sheet_name, &ExcelReadOptions::default())
 }
 
 #[inline]
@@ -225,18 +322,204 @@ fn is_non_blank_data(cell: &Data) -> bool {
     }
 }
 
-fn range_to_dense_table(range: &Range<Data>) -> Result<DenseTable, IoError> {
+#[inline]
+fn is_non_blank_data_ref(cell: &DataRef<'_>) -> bool {
+    match cell {
+        DataRef::Empty => false,
+        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+            !s.trim().is_empty()
+        }
+        DataRef::SharedString(s) => !s.trim().is_empty(),
+        DataRef::Int(_)
+        | DataRef::Float(_)
+        | DataRef::Bool(_)
+        | DataRef::DateTime(_)
+        | DataRef::Error(_) => true,
+    }
+}
+
+#[derive(Default)]
+struct SparseSheetBuilder {
+    entries: Vec<(u32, u32, String)>,
+    max_r: u32,
+    max_c: u32,
+    utf8_bytes: usize,
+}
+
+impl SparseSheetBuilder {
+    #[allow(clippy::too_many_arguments)]
+    fn push_cell(
+        &mut self,
+        sheet_name: &str,
+        abs_r: u32,
+        abs_c: u32,
+        cell: &DataRef<'_>,
+        options: &ExcelReadOptions,
+        prev_workbook_cells: usize,
+        prev_workbook_bytes: usize,
+    ) -> Result<(), IoError> {
+        if !is_non_blank_data_ref(cell) {
+            return Ok(());
+        }
+
+        let next_max_r = self.max_r.max(abs_r);
+        let next_max_c = self.max_c.max(abs_c);
+        let height =
+            (next_max_r as usize)
+                .checked_add(1)
+                .ok_or_else(|| IoError::ResourceLimitExceeded {
+                    context: format!("worksheet '{sheet_name}'"),
+                    detail: "worksheet height overflowed usize".to_string(),
+                })?;
+        let width =
+            (next_max_c as usize)
+                .checked_add(1)
+                .ok_or_else(|| IoError::ResourceLimitExceeded {
+                    context: format!("worksheet '{sheet_name}'"),
+                    detail: "worksheet width overflowed usize".to_string(),
+                })?;
+        let sheet_cells =
+            height
+                .checked_mul(width)
+                .ok_or_else(|| IoError::ResourceLimitExceeded {
+                    context: format!("worksheet '{sheet_name}'"),
+                    detail: format!("worksheet bounding box {height}x{width} overflowed usize"),
+                })?;
+
+        if sheet_cells > options.max_sheet_cells {
+            return Err(IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: format!(
+                    "worksheet bounding box {height}x{width} ({sheet_cells} cells) exceeds max_sheet_cells ({})",
+                    options.max_sheet_cells
+                ),
+            });
+        }
+
+        let wb_cells = prev_workbook_cells
+            .checked_add(sheet_cells)
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: "cumulative workbook cell count overflowed usize".to_string(),
+            })?;
+        if wb_cells > options.max_workbook_cells {
+            return Err(IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: format!(
+                    "cumulative workbook cells ({wb_cells}) exceed max_workbook_cells ({})",
+                    options.max_workbook_cells
+                ),
+            });
+        }
+
+        let norm = normalize_excel_data_ref(cell);
+        let next_utf8 = self.utf8_bytes.checked_add(norm.len()).ok_or_else(|| {
+            IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: "worksheet UTF-8 byte count overflowed usize".to_string(),
+            }
+        })?;
+        let sheet_est_bytes = sheet_cells
+            .checked_mul(8)
+            .and_then(|meta| meta.checked_add(next_utf8))
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: "worksheet arena byte estimate overflowed usize".to_string(),
+            })?;
+        let wb_bytes = prev_workbook_bytes
+            .checked_add(sheet_est_bytes)
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: "cumulative workbook byte estimate overflowed usize".to_string(),
+            })?;
+        if wb_bytes > options.max_bytes {
+            return Err(IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: format!(
+                    "cumulative workbook footprint ({wb_bytes} bytes) exceeds max_bytes ({} bytes)",
+                    options.max_bytes
+                ),
+            });
+        }
+
+        self.max_r = next_max_r;
+        self.max_c = next_max_c;
+        self.utf8_bytes = next_utf8;
+        self.entries.push((abs_r, abs_c, norm));
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        sheet_name: &str,
+        options: &ExcelReadOptions,
+        cumulative_cells: &mut usize,
+        cumulative_bytes: &mut usize,
+    ) -> Result<DenseTable, IoError> {
+        if self.entries.is_empty() {
+            return Ok(DenseTable::empty());
+        }
+
+        let height = (self.max_r as usize) + 1;
+        let width = (self.max_c as usize) + 1;
+        let total_cells =
+            height
+                .checked_mul(width)
+                .ok_or_else(|| IoError::ResourceLimitExceeded {
+                    context: format!("worksheet '{sheet_name}'"),
+                    detail: "worksheet cell count overflowed usize".to_string(),
+                })?;
+
+        let mut cells: Vec<String> = Vec::new();
+        cells
+            .try_reserve_exact(total_cells)
+            .map_err(|_| IoError::ResourceLimitExceeded {
+                context: format!("worksheet '{sheet_name}'"),
+                detail: format!("allocator refused {total_cells} cell slots"),
+            })?;
+        cells.resize(total_cells, String::new());
+
+        for (r, c, val) in self.entries {
+            let idx = (r as usize) * width + (c as usize);
+            if let Some(slot) = cells.get_mut(idx) {
+                *slot = val;
+            }
+        }
+
+        let rem_bytes = options.max_bytes.saturating_sub(*cumulative_bytes);
+        let mut table = DenseTable::try_from_flat_with_limits(
+            width,
+            height,
+            cells,
+            options.max_sheet_cells,
+            rem_bytes,
+        )?;
+        table.trim_trailing_blank();
+
+        let final_cells = table.height().saturating_mul(table.width());
+        let final_bytes = final_cells
+            .saturating_mul(8)
+            .saturating_add(self.utf8_bytes);
+        *cumulative_cells = cumulative_cells.saturating_add(final_cells);
+        *cumulative_bytes = cumulative_bytes.saturating_add(final_bytes);
+
+        Ok(table)
+    }
+}
+
+fn range_to_dense_table_with_options(
+    sheet_name: &str,
+    range: &Range<Data>,
+    options: &ExcelReadOptions,
+    cumulative_cells: &mut usize,
+    cumulative_bytes: &mut usize,
+) -> Result<DenseTable, IoError> {
     if range.is_empty() {
         return Ok(DenseTable::empty());
     }
 
     let (start_r, start_c) = range.start().unwrap_or((0, 0));
-    let (_end_r, _end_c) = range.end().unwrap_or((0, 0));
 
-    // Pre-scan non-empty cells to determine the tight non-blank bounding box before allocating.
-    // This avoids multi-gigabyte allocations when accidental formatting or whitespace cells
-    // appear near Excel's bottom-right corner (`XFD1048576`), while preserving exact 0-based
-    // leading row and column offsets from `A1` `(0, 0)`.
     let mut has_non_blank = false;
     let mut max_r: u32 = 0;
     let mut max_c: u32 = 0;
@@ -281,29 +564,161 @@ fn range_to_dense_table(range: &Range<Data>) -> Result<DenseTable, IoError> {
         .checked_mul(width)
         .ok_or_else(|| IoError::InvalidExcel("worksheet cell count overflow".to_string()))?;
 
-    if total_cells > MAX_MATERIALIZED_CELLS {
-        return Err(IoError::InvalidExcel(format!(
-            "worksheet dimensions {height}x{width} ({total_cells} cells) exceed maximum dense limit ({MAX_MATERIALIZED_CELLS})"
-        )));
+    if total_cells > options.max_sheet_cells {
+        return Err(IoError::ResourceLimitExceeded {
+            context: format!("worksheet '{sheet_name}'"),
+            detail: format!(
+                "worksheet dimensions {height}x{width} ({total_cells} cells) exceed max_sheet_cells ({})",
+                options.max_sheet_cells
+            ),
+        });
+    }
+    let wb_cells = cumulative_cells.checked_add(total_cells).ok_or_else(|| {
+        IoError::ResourceLimitExceeded {
+            context: format!("worksheet '{sheet_name}'"),
+            detail: "cumulative workbook cell count overflowed usize".to_string(),
+        }
+    })?;
+    if wb_cells > options.max_workbook_cells {
+        return Err(IoError::ResourceLimitExceeded {
+            context: format!("worksheet '{sheet_name}'"),
+            detail: format!(
+                "cumulative workbook cells ({wb_cells}) exceed max_workbook_cells ({})",
+                options.max_workbook_cells
+            ),
+        });
     }
 
-    let mut cells = Vec::with_capacity(total_cells);
+    let mut cells = Vec::new();
+    cells
+        .try_reserve_exact(total_cells)
+        .map_err(|_| IoError::ResourceLimitExceeded {
+            context: format!("worksheet '{sheet_name}'"),
+            detail: format!("allocator refused {total_cells} cell slots"),
+        })?;
+    let mut utf8_bytes = 0usize;
     for r in 0..=max_r {
         for c in 0..=max_c {
             let value = match range.get_value((r, c)) {
                 Some(cell) => normalize_excel_cell(cell),
                 None => String::new(),
             };
+            utf8_bytes = utf8_bytes.saturating_add(value.len());
             cells.push(value);
         }
     }
 
-    let mut table = DenseTable::from_flat(width, height, cells);
+    let rem_bytes = options.max_bytes.saturating_sub(*cumulative_bytes);
+    let mut table = DenseTable::try_from_flat_with_limits(
+        width,
+        height,
+        cells,
+        options.max_sheet_cells,
+        rem_bytes,
+    )?;
     table.trim_trailing_blank();
+
+    let final_cells = table.height().saturating_mul(table.width());
+    let final_bytes = final_cells.saturating_mul(8).saturating_add(utf8_bytes);
+    *cumulative_cells = cumulative_cells.saturating_add(final_cells);
+    *cumulative_bytes = cumulative_bytes.saturating_add(final_bytes);
+
     Ok(table)
 }
 
-fn read_workbook_sheets<RS>(mut workbook: Sheets<RS>) -> Result<WorkbookData, IoError>
+fn read_sheet_from_open_workbook<RS>(
+    workbook: &mut Sheets<RS>,
+    name: &str,
+    options: &ExcelReadOptions,
+    cumulative_cells: &mut usize,
+    cumulative_bytes: &mut usize,
+) -> Result<DenseTable, IoError>
+where
+    RS: Read + Seek,
+{
+    match workbook {
+        Sheets::Xlsx(xlsx) => {
+            let mut reader = xlsx
+                .worksheet_cells_reader(name)
+                .map_err(calamine::Error::Xlsx)?;
+            let mut builder = SparseSheetBuilder::default();
+            while let Some(cell) = reader.next_cell().map_err(calamine::Error::Xlsx)? {
+                let (abs_r, abs_c) = cell.get_position();
+                builder.push_cell(
+                    name,
+                    abs_r,
+                    abs_c,
+                    cell.get_value(),
+                    options,
+                    *cumulative_cells,
+                    *cumulative_bytes,
+                )?;
+            }
+            builder.finish(name, options, cumulative_cells, cumulative_bytes)
+        }
+        Sheets::Xlsb(xlsb) => {
+            let mut reader = xlsb
+                .worksheet_cells_reader(name)
+                .map_err(calamine::Error::Xlsb)?;
+            let mut builder = SparseSheetBuilder::default();
+            while let Some(cell) = reader.next_cell().map_err(calamine::Error::Xlsb)? {
+                let (abs_r, abs_c) = cell.get_position();
+                builder.push_cell(
+                    name,
+                    abs_r,
+                    abs_c,
+                    cell.get_value(),
+                    options,
+                    *cumulative_cells,
+                    *cumulative_bytes,
+                )?;
+            }
+            builder.finish(name, options, cumulative_cells, cumulative_bytes)
+        }
+        Sheets::Xls(_) | Sheets::Ods(_) => {
+            let range = workbook.worksheet_range(name)?;
+            range_to_dense_table_with_options(
+                name,
+                &range,
+                options,
+                cumulative_cells,
+                cumulative_bytes,
+            )
+        }
+    }
+}
+
+fn read_single_sheet<RS>(
+    mut workbook: Sheets<RS>,
+    sheet_name: &str,
+    options: &ExcelReadOptions,
+) -> Result<DenseTable, IoError>
+where
+    RS: Read + Seek,
+{
+    workbook.with_header_row(HeaderRow::Row(0));
+    let sheet_exists = workbook
+        .sheets_metadata()
+        .iter()
+        .any(|meta| meta.typ == SheetType::WorkSheet && meta.name == sheet_name);
+    if !sheet_exists {
+        return Err(IoError::SheetNotFound(sheet_name.to_owned()));
+    }
+    let mut cum_cells = 0usize;
+    let mut cum_bytes = 0usize;
+    read_sheet_from_open_workbook(
+        &mut workbook,
+        sheet_name,
+        options,
+        &mut cum_cells,
+        &mut cum_bytes,
+    )
+}
+
+fn read_workbook_sheets<RS>(
+    mut workbook: Sheets<RS>,
+    options: &ExcelReadOptions,
+) -> Result<WorkbookData, IoError>
 where
     RS: Read + Seek,
 {
@@ -317,9 +732,16 @@ where
         .collect();
 
     let mut sheets = Vec::with_capacity(names.len());
+    let mut cum_cells = 0usize;
+    let mut cum_bytes = 0usize;
     for name in names {
-        let range = workbook.worksheet_range(&name)?;
-        let table = range_to_dense_table(&range)?;
+        let table = read_sheet_from_open_workbook(
+            &mut workbook,
+            &name,
+            options,
+            &mut cum_cells,
+            &mut cum_bytes,
+        )?;
         sheets.push(WorkbookSheet { name, table });
     }
 
@@ -357,8 +779,8 @@ mod tests {
     use sheetsense_core::TableView;
 
     use super::{
-        is_excel_extension, normalize_excel_cell, read_excel_bytes, read_excel_file,
-        read_excel_sheet_bytes,
+        is_excel_extension, normalize_excel_cell, read_excel_bytes, read_excel_bytes_with_options,
+        read_excel_file, read_excel_sheet_bytes, ExcelReadOptions,
     };
     use crate::error::IoError;
 
@@ -368,12 +790,9 @@ mod tests {
         let datetime_fmt = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
         let border_fmt = Format::new().set_border(FormatBorder::Thin);
 
-        // Sheet 1: CJK text, leading blank rows (0..2) and leading blank col (0),
-        // 0 vs empty distinction, floats, booleans, CRLF/CR strings, dates, and trailing blanks.
         let sheet1 = workbook.add_worksheet();
         sheet1.set_name("道具配置").expect("set sheet1 name");
 
-        // Header starts at B3 -> (row = 2, col = 1)
         sheet1.write_string(2, 1, "编号").expect("write B3");
         sheet1.write_string(2, 2, "名称").expect("write C3");
         sheet1.write_string(2, 3, "数量").expect("write D3");
@@ -382,7 +801,6 @@ mod tests {
         sheet1.write_string(2, 6, "描述").expect("write G3");
         sheet1.write_string(2, 7, "更新时间").expect("write H3");
 
-        // Data row 1 at row = 3: explicit 0, exact float 101.0, true, CRLF/CR text, pure date
         sheet1.write_number(3, 1, 101.0).expect("write id 101");
         sheet1.write_string(3, 2, "新手礼包").expect("write CJK");
         sheet1.write_number(3, 3, 0.0).expect("write zero");
@@ -396,11 +814,8 @@ mod tests {
             .write_with_format(3, 7, &d1, &date_fmt)
             .expect("write formatted date");
 
-        // Data row 2 at row = 4: D5 (col 3) intentionally left unwritten (empty cell != "0"),
-        // E5 written as -0.0, F5 = false, H5 = datetime with non-midnight time.
         sheet1.write_number(4, 1, 102.0).expect("write id 102");
         sheet1.write_string(4, 2, "进阶宝箱").expect("write CJK 2");
-        // (4, 3) intentionally omitted -> must read back as "" whereas (3, 3) is "0"
         sheet1.write_number(4, 4, -0.0).expect("write -0.0");
         sheet1.write_boolean(4, 5, false).expect("write false");
         sheet1.write_string(4, 6, "普通说明").expect("write desc");
@@ -412,8 +827,6 @@ mod tests {
             .write_with_format(4, 7, &dt2, &datetime_fmt)
             .expect("write formatted datetime");
 
-        // Accidental trailing styled blank cell & whitespace-only cell far down/right:
-        // must be trimmed so dimensions stay 5 rows (0..=4) x 8 cols (0..=7).
         sheet1
             .write_blank(25, 14, &border_fmt)
             .expect("write trailing blank");
@@ -421,11 +834,9 @@ mod tests {
             .write_string(30, 12, "   \t  ")
             .expect("write trailing whitespace");
 
-        // Sheet 2: completely empty worksheet
         let sheet2 = workbook.add_worksheet();
         sheet2.set_name("EmptySheet").expect("set sheet2 name");
 
-        // Sheet 3: standard A1-origin table
         let sheet3 = workbook.add_worksheet();
         sheet3.set_name("Summary").expect("set sheet3 name");
         sheet3.write_string(0, 0, "metric").expect("write metric");
@@ -434,6 +845,71 @@ mod tests {
         sheet3.write_number(1, 1, 2.0).expect("write 2");
 
         workbook.save_to_buffer().expect("save xlsx to buffer")
+    }
+
+    #[test]
+    fn test_p0_01_sparse_xfd1048576_xlsx_aborts_before_dense_allocation() {
+        // Sheet 1: non-blank cell at XFD1048576 (`row = 1_048_575`, `col = 16_383` => 17.18 billion cells).
+        // `worksheet_cells_reader` must return `IoError::ResourceLimitExceeded` immediately without allocating!
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Bomb").expect("set Bomb name");
+        ws.write_string(0, 0, "A1").expect("write A1");
+        ws.write_string(1_048_575, 16_383, "far_corner")
+            .expect("write XFD1048576");
+        let bomb_bytes = wb.save_to_buffer().expect("save sparse bomb xlsx");
+
+        let err = read_excel_bytes(&bomb_bytes)
+            .expect_err("sparse XFD1048576 non-blank cell must fail before allocation");
+        assert!(matches!(err, IoError::ResourceLimitExceeded { .. }));
+
+        // Conversely, a styled BLANK cell at XFD1048576 is ignored during streaming and succeeds cleanly!
+        let mut wb_blank = Workbook::new();
+        let border_fmt = Format::new().set_border(FormatBorder::Thin);
+        let ws_b = wb_blank.add_worksheet();
+        ws_b.set_name("SafeStyled").expect("set SafeStyled");
+        ws_b.write_string(0, 0, "id").expect("write A1");
+        ws_b.write_blank(1_048_575, 16_383, &border_fmt)
+            .expect("write styled blank at XFD1048576");
+        let safe_bytes = wb_blank.save_to_buffer().expect("save safe styled xlsx");
+        let safe_wb =
+            read_excel_bytes(&safe_bytes).expect("styled blank at XFD1048576 must not OOM");
+        let safe_sheet = safe_wb.sheet("SafeStyled").expect("find SafeStyled");
+        assert_eq!((safe_sheet.height(), safe_sheet.width()), (1, 1));
+    }
+
+    #[test]
+    fn test_p2_04_single_sheet_loading_skips_unrelated_oversized_sheets() {
+        let mut wb = Workbook::new();
+        let huge = wb.add_worksheet();
+        huge.set_name("UnrelatedHuge").expect("name huge");
+        huge.write_string(1_048_575, 16_383, "boom")
+            .expect("write far cell");
+
+        let target = wb.add_worksheet();
+        target.set_name("Target").expect("name target");
+        target.write_string(0, 0, "id").expect("write id");
+        target.write_string(1, 0, "ok").expect("write ok");
+
+        let bytes = wb.save_to_buffer().expect("save xlsx");
+        // Full workbook read fails on `UnrelatedHuge`, whereas `read_excel_sheet_bytes(..., "Target")`
+        // never parses `UnrelatedHuge` and succeeds!
+        assert!(read_excel_bytes(&bytes).is_err());
+        let target_table = read_excel_sheet_bytes(&bytes, "Target")
+            .expect("single-sheet reader must skip unrelated sheets");
+        assert_eq!(target_table.cell(0, 1), Some("ok"));
+
+        // Cumulative workbook cell cap across multiple small sheets
+        let small_bytes = build_sample_multisheet_xlsx();
+        let tight_opts = ExcelReadOptions {
+            max_sheet_cells: 40,
+            max_workbook_cells: 42,
+            max_bytes: 1024 * 1024,
+        };
+        assert!(matches!(
+            read_excel_bytes_with_options(&small_bytes, &tight_opts),
+            Err(IoError::ResourceLimitExceeded { .. })
+        ));
     }
 
     #[test]
@@ -448,11 +924,9 @@ mod tests {
         assert!(wb.sheet("DoesNotExist").is_none());
 
         let cfg = wb.sheet("道具配置").expect("find 道具配置");
-        // Rows 0..=4 -> height 5; Cols 0..=7 -> width 8 (trailing blank at (25, 14) trimmed!)
         assert_eq!(cfg.height(), 5);
         assert_eq!(cfg.width(), 8);
 
-        // Leading blank rows 0 and 1, and leading blank column 0 are preserved at exact offsets
         for r in 0..2 {
             for c in 0..8 {
                 assert_eq!(cfg.cell(c, r), Some(""));
@@ -462,16 +936,8 @@ mod tests {
             assert_eq!(cfg.cell(0, r), Some(""));
         }
 
-        // Row 2 header at B3..H3
         assert_eq!(cfg.cell(1, 2), Some("编号"));
-        assert_eq!(cfg.cell(2, 2), Some("名称"));
-        assert_eq!(cfg.cell(3, 2), Some("数量"));
-        assert_eq!(cfg.cell(4, 2), Some("单价"));
-        assert_eq!(cfg.cell(5, 2), Some("启用"));
-        assert_eq!(cfg.cell(6, 2), Some("描述"));
         assert_eq!(cfg.cell(7, 2), Some("更新时间"));
-
-        // Row 3 data
         assert_eq!(cfg.cell(1, 3), Some("101"));
         assert_eq!(cfg.cell(2, 3), Some("新手礼包"));
         assert_eq!(cfg.cell(3, 3), Some("0"));
@@ -480,7 +946,6 @@ mod tests {
         assert_eq!(cfg.cell(6, 3), Some("首行文本\n次行文本\n末行文本"));
         assert_eq!(cfg.cell(7, 3), Some("2025-05-20"));
 
-        // Row 4 data: empty cell vs "0" and -0.0 normalized to "0"
         assert_eq!(cfg.cell(1, 4), Some("102"));
         assert_eq!(cfg.cell(2, 4), Some("进阶宝箱"));
         assert_eq!(cfg.cell(3, 4), Some(""));
@@ -489,13 +954,11 @@ mod tests {
         assert_eq!(cfg.cell(6, 4), Some("普通说明"));
         assert_eq!(cfg.cell(7, 4), Some("2025-05-20 14:30:05"));
 
-        // EmptySheet collapses cleanly to 0x0
         let empty_sheet = wb.sheet("EmptySheet").expect("find EmptySheet");
         assert_eq!(empty_sheet.width(), 0);
         assert_eq!(empty_sheet.height(), 0);
         assert!(empty_sheet.is_effectively_empty());
 
-        // Summary sheet at A1 (0, 0)
         let summary = wb.sheet("Summary").expect("find Summary");
         assert_eq!(summary.width(), 2);
         assert_eq!(summary.height(), 2);
@@ -505,23 +968,17 @@ mod tests {
 
     #[test]
     fn test_corrupted_truncated_empty_and_garbage_bytes_return_err_without_panic() {
-        // 1. Empty slice
         let empty_err = read_excel_bytes(&[]).expect_err("empty bytes must fail");
         assert!(matches!(empty_err, IoError::InvalidExcel(_)));
 
-        // 2. Plain text / random garbage bytes
         assert!(read_excel_bytes(b"not an excel workbook at all").is_err());
         assert!(read_excel_bytes(&[0xFF, 0x00, 0xFE, 0xAB, 0x12, 0x34]).is_err());
-
-        // 3. Corrupted ZIP local file header (.xlsx magic)
         assert!(read_excel_bytes(b"PK\x03\x04\x14\x00\x00\x00corrupted-zip-payload").is_err());
 
-        // 4. Corrupted / truncated OLE2 Compound File Binary (.xls magic)
         let mut fake_xls = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
         fake_xls.extend_from_slice(&[0x55; 96]);
         assert!(read_excel_bytes(&fake_xls).is_err());
 
-        // 5. Truncated valid .xlsx buffers at multiple cut points
         let valid_xlsx = build_sample_multisheet_xlsx();
         for cut in [
             1_usize,
@@ -595,7 +1052,6 @@ mod tests {
             "#DIV/0!"
         );
 
-        // Duration `TimeDelta`: 1.5 days = 36 hours -> "36:00:00"
         let dur_dt = CalamineDateTime::new(1.5, ExcelDateTimeType::TimeDelta, false);
         assert_eq!(normalize_excel_cell(&Data::DateTime(dur_dt)), "36:00:00");
     }

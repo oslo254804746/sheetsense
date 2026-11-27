@@ -1,13 +1,17 @@
-//! Multi-sheet workbook matching, empty-sheet short-circuiting, parallel `rayon` diff orchestration,
+//! Multi-sheet workbook matching (exact-name priority + deterministic content-similarity rename
+//! detection + tab move tracking), empty-sheet short-circuiting, parallel `rayon` diff orchestration,
 //! and multi-sheet rendering for `SheetSense`.
 
+use std::collections::HashMap;
+
 use sheetsense_core::{
-    detect_moved_pairs, stationary_barrier_merge, CompareOptions, DenseTable, DiffSummary,
-    SideBySideGrid, StructuredDiff, TableView, Unit,
+    detect_moved_pairs, normalize_cell, stationary_barrier_merge, validate_options_for_tables,
+    CompareOptions, DenseTable, DiffSummary, SideBySideGrid, StructuredDiff, TableView, Unit,
 };
 use sheetsense_io::{write_csv_string, IoError, WorkbookData, WorkbookSheet};
 use sheetsense_render::{
-    escape_html, escape_markdown_cell, AnsiOptions, HtmlOptions, MarkdownOptions,
+    escape_html, escape_markdown_cell, pad_or_truncate_visual, sanitize_inline_text, AnsiOptions,
+    HtmlOptions, MarkdownOptions,
 };
 
 #[cfg(feature = "serde")]
@@ -15,27 +19,38 @@ use sheetsense_render::RenderError;
 
 use crate::{SheetSenseError, TableDiffReport};
 
+/// Minimum symmetric non-empty cell multiset Dice similarity (`(0.5, 1.0]`) required to pair
+/// two uniquely best-matching unmatched non-empty worksheets as [`SheetStatus::Renamed`].
+const SHEET_RENAME_SIMILARITY_THRESHOLD: f64 = 0.5_f64;
+
 /// Structural diff classification of an individual worksheet within a workbook comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SheetStatus {
-    /// Worksheet exists in both workbooks with non-empty data and zero differences.
+    /// Worksheet exists in both workbooks under the same name with non-empty data and zero cell/row/col differences.
     Unchanged,
-    /// Worksheet exists in both workbooks and has structural or cell-level differences.
+    /// Worksheet exists in both workbooks under the same name and has structural or cell-level differences.
     Modified,
-    /// Non-empty worksheet exists only in the new (right) workbook.
+    /// Unmatched non-empty worksheet paired across workbooks by unique content similarity (`> 0.5`).
+    Renamed,
+    /// Worksheet exists only in the new (right) workbook.
     Added,
-    /// Non-empty worksheet exists only in the old (left) workbook.
+    /// Worksheet exists only in the old (left) workbook.
     Deleted,
-    /// Worksheet is effectively empty on both sides (short-circuited without alignment).
+    /// Paired worksheet (or auxiliary blank tab on single-sided multi-sheet workbook) is effectively empty.
     Empty,
 }
 
 impl SheetStatus {
-    /// Returns `true` if this worksheet was modified, added, or deleted.
+    /// Returns `true` if this worksheet status itself represents a content or tab-existence change
+    /// (`Modified`, `Renamed`, `Added`, or `Deleted`). Note that an `Unchanged` or `Empty` worksheet
+    /// may still have `SheetDiffReport::is_moved() == true` when tabs were reordered.
     #[inline]
     pub const fn has_changes(self) -> bool {
-        matches!(self, Self::Modified | Self::Added | Self::Deleted)
+        matches!(
+            self,
+            Self::Modified | Self::Renamed | Self::Added | Self::Deleted
+        )
     }
 
     /// Human-readable PascalCase status label.
@@ -44,6 +59,7 @@ impl SheetStatus {
         match self {
             Self::Unchanged => "Unchanged",
             Self::Modified => "Modified",
+            Self::Renamed => "Renamed",
             Self::Added => "Added",
             Self::Deleted => "Deleted",
             Self::Empty => "Empty",
@@ -56,6 +72,7 @@ impl SheetStatus {
         match self {
             Self::Unchanged => "unchanged",
             Self::Modified => "modified",
+            Self::Renamed => "renamed",
             Self::Added => "added",
             Self::Deleted => "deleted",
             Self::Empty => "empty",
@@ -69,23 +86,31 @@ impl SheetStatus {
 pub struct WorkbookDiffSummary {
     /// Total number of unified worksheets in the workbook comparison.
     pub total_sheets: usize,
-    /// Number of paired non-empty worksheets with identical content.
+    /// Number of same-name paired non-empty worksheets with identical content.
     pub unchanged_sheets: usize,
-    /// Number of paired worksheets with structural or cell-level changes.
+    /// Number of same-name paired worksheets with structural or cell-level changes.
     pub modified_sheets: usize,
-    /// Number of newly added non-empty worksheets.
+    /// Number of non-empty worksheets paired across distinct tab names (`old_name -> new_name`).
+    pub renamed_sheets: usize,
+    /// Number of paired worksheets whose tab order moved across the workbook (when `options.ordered` is `true`).
+    pub moved_sheets: usize,
+    /// Number of newly added worksheets.
     pub added_sheets: usize,
-    /// Number of deleted non-empty worksheets.
+    /// Number of deleted worksheets.
     pub deleted_sheets: usize,
-    /// Number of effectively empty worksheets short-circuited without diffing.
+    /// Number of effectively empty paired worksheets short-circuited without alignment.
     pub empty_sheets: usize,
 }
 
 impl WorkbookDiffSummary {
-    /// Returns `true` if any worksheet was modified, added, or deleted.
+    /// Returns `true` if any worksheet was modified, renamed, moved, added, or deleted.
     #[inline]
     pub const fn has_changes(&self) -> bool {
-        self.modified_sheets > 0 || self.added_sheets > 0 || self.deleted_sheets > 0
+        self.modified_sheets > 0
+            || self.renamed_sheets > 0
+            || self.moved_sheets > 0
+            || self.added_sheets > 0
+            || self.deleted_sheets > 0
     }
 
     fn from_sheets(sheets: &[SheetDiffReport]) -> Self {
@@ -97,9 +122,13 @@ impl WorkbookDiffSummary {
             match sheet.status {
                 SheetStatus::Unchanged => summary.unchanged_sheets += 1,
                 SheetStatus::Modified => summary.modified_sheets += 1,
+                SheetStatus::Renamed => summary.renamed_sheets += 1,
                 SheetStatus::Added => summary.added_sheets += 1,
                 SheetStatus::Deleted => summary.deleted_sheets += 1,
                 SheetStatus::Empty => summary.empty_sheets += 1,
+            }
+            if sheet.is_moved {
+                summary.moved_sheets += 1;
             }
         }
         summary
@@ -110,35 +139,66 @@ impl WorkbookDiffSummary {
 #[derive(Debug, Clone)]
 pub struct SheetDiffReport {
     name: String,
+    old_name: Option<String>,
+    new_name: Option<String>,
     status: SheetStatus,
+    is_moved: bool,
     report: TableDiffReport,
 }
 
 impl SheetDiffReport {
-    pub(crate) fn new(name: String, status: SheetStatus, report: TableDiffReport) -> Self {
+    pub(crate) fn new_with_meta(
+        name: String,
+        old_name: Option<String>,
+        new_name: Option<String>,
+        status: SheetStatus,
+        is_moved: bool,
+        report: TableDiffReport,
+    ) -> Self {
         Self {
             name,
+            old_name,
+            new_name,
             status,
+            is_moved,
             report,
         }
     }
 
-    /// Worksheet tab name.
+    /// Canonical worksheet tab name (uses `new_name` when present, otherwise `old_name`).
     #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Worksheet-level diff status (`Unchanged`, `Modified`, `Added`, `Deleted`, or `Empty`).
+    /// Worksheet tab name in the old (left) workbook, if present.
+    #[inline]
+    pub fn old_name(&self) -> Option<&str> {
+        self.old_name.as_deref()
+    }
+
+    /// Worksheet tab name in the new (right) workbook, if present.
+    #[inline]
+    pub fn new_name(&self) -> Option<&str> {
+        self.new_name.as_deref()
+    }
+
+    /// Worksheet-level diff status (`Unchanged`, `Modified`, `Renamed`, `Added`, `Deleted`, or `Empty`).
     #[inline]
     pub fn status(&self) -> SheetStatus {
         self.status
     }
 
-    /// Returns `true` if this worksheet has any structural or cell-level differences.
+    /// Returns `true` if this worksheet tab moved relative to stationary tabs in the workbook.
+    #[inline]
+    pub fn is_moved(&self) -> bool {
+        self.is_moved
+    }
+
+    /// Returns `true` if this worksheet has any content, existence, rename, or tab-order differences.
     #[inline]
     pub fn has_changes(&self) -> bool {
-        self.status.has_changes()
+        self.status.has_changes() || self.is_moved
     }
 
     /// Underlying [`TableDiffReport`] for this worksheet.
@@ -147,7 +207,7 @@ impl SheetDiffReport {
         &self.report
     }
 
-    /// Side-by-side comparison grid for this worksheet (lazily materialized on first access when eligible).
+    /// Side-by-side comparison grid for this worksheet (lazily materialized on first access).
     #[inline]
     pub fn side_by_side(&self) -> &SideBySideGrid {
         self.report.side_by_side()
@@ -163,6 +223,22 @@ impl SheetDiffReport {
     #[inline]
     pub fn summary(&self) -> &DiffSummary {
         self.report.summary()
+    }
+
+    fn status_badge_text(&self) -> String {
+        let base = if self.status == SheetStatus::Renamed {
+            match (self.old_name(), self.new_name()) {
+                (Some(o), Some(n)) => format!("Renamed: {o}->{n}"),
+                _ => "Renamed".to_string(),
+            }
+        } else {
+            self.status.label().to_string()
+        };
+        if self.is_moved {
+            format!("{base}, Moved")
+        } else {
+            base
+        }
     }
 }
 
@@ -185,10 +261,14 @@ impl WorkbookDiffReport {
         &self.sheets
     }
 
-    /// Looks up a worksheet diff report by exact worksheet name.
+    /// Looks up a worksheet diff report by exact worksheet name (matches canonical `name`, `new_name`, or `old_name`).
     #[inline]
     pub fn sheet(&self, name: &str) -> Option<&SheetDiffReport> {
-        self.sheets.iter().find(|s| s.name == name)
+        self.sheets.iter().find(|s| s.name == name).or_else(|| {
+            self.sheets.iter().find(|s| {
+                s.new_name.as_deref() == Some(name) || s.old_name.as_deref() == Some(name)
+            })
+        })
     }
 
     /// Aggregate worksheet-level summary counts.
@@ -206,12 +286,13 @@ impl WorkbookDiffReport {
     /// Returns a narrowed [`WorkbookDiffReport`] containing only `sheet_name`, or
     /// `Err(SheetSenseError::Io(IoError::SheetNotFound(...)))` if `sheet_name` is absent.
     pub fn filter_sheet(&self, sheet_name: &str) -> Result<Self, SheetSenseError> {
-        let found = self
-            .sheets
-            .iter()
-            .find(|s| s.name == sheet_name)
+        let mut found = self
+            .sheet(sheet_name)
+            .cloned()
             .ok_or_else(|| SheetSenseError::Io(IoError::SheetNotFound(sheet_name.to_string())))?;
-        Ok(Self::from_sheets(vec![found.clone()]))
+        // A single isolated worksheet has no sibling tabs to reorder against.
+        found.is_moved = false;
+        Ok(Self::from_sheets(vec![found]))
     }
 
     fn visible_sheets(&self) -> Vec<&SheetDiffReport> {
@@ -253,16 +334,25 @@ impl WorkbookDiffReport {
                 out.push('\n');
             }
 
-            let banner = format!(
-                "=== Sheet: {} [{}] ===",
-                sheet.name(),
-                sheet.status().label()
-            );
+            let safe_name = sanitize_inline_text(sheet.name());
+            let badge_text = sheet.status_badge_text();
+            let safe_badge = sanitize_inline_text(&badge_text);
+            let raw_banner = format!("=== Sheet: {safe_name} [{safe_badge}] ===");
+            let banner = if ansi_opts.max_total_width > 0
+                && unicode_width_exceeds(&raw_banner, ansi_opts.max_total_width)
+            {
+                pad_or_truncate_visual(&raw_banner, ansi_opts.max_total_width)
+                    .trim_end()
+                    .to_string()
+            } else {
+                raw_banner
+            };
+
             if ansi_opts.color {
                 let code = match sheet.status() {
                     SheetStatus::Added => "\x1b[1;32m",
                     SheetStatus::Deleted => "\x1b[1;31m",
-                    SheetStatus::Modified => "\x1b[1;33m",
+                    SheetStatus::Modified | SheetStatus::Renamed => "\x1b[1;33m",
                     SheetStatus::Unchanged | SheetStatus::Empty => "\x1b[1;36m",
                 };
                 out.push_str(code);
@@ -291,14 +381,17 @@ impl WorkbookDiffReport {
         out.push_str("<div class=\"sheetsense-workbook\">\n");
         for sheet in visible {
             let escaped_name = escape_html(sheet.name());
+            let escaped_badge = escape_html(&sheet.status_badge_text());
             out.push_str("<section class=\"sheetsense-sheet\" data-sheet=\"");
             out.push_str(&escaped_name);
             out.push_str("\" data-status=\"");
             out.push_str(sheet.status().as_code());
+            out.push_str("\" data-moved=\"");
+            out.push_str(if sheet.is_moved() { "true" } else { "false" });
             out.push_str("\">\n<h2 class=\"ss-sheet-title\">");
             out.push_str(&escaped_name);
             out.push_str(" <span class=\"ss-badge\">");
-            out.push_str(sheet.status().label());
+            out.push_str(&escaped_badge);
             out.push_str("</span></h2>\n<div class=\"ss-table-wrap\">\n");
             out.push_str(&sheet.report().render_html_fragment_with_options(html_opts));
             out.push_str("\n</div>\n</section>\n");
@@ -328,9 +421,11 @@ impl WorkbookDiffReport {
         page.push_str(&escaped_title);
         page.push_str("</h1>\n<div class=\"ss-summary\">");
         page.push_str(&format!(
-            "<span class=\"ss-badge\">{} sheets ({} modified, +{} added, -{} deleted)</span>",
+            "<span class=\"ss-badge\">{} sheets ({} modified, ~{} renamed, {} moved, +{} added, -{} deleted)</span>",
             self.summary.total_sheets,
             self.summary.modified_sheets,
+            self.summary.renamed_sheets,
+            self.summary.moved_sheets,
             self.summary.added_sheets,
             self.summary.deleted_sheets,
         ));
@@ -360,7 +455,7 @@ impl WorkbookDiffReport {
             out.push_str("### ");
             out.push_str(&escape_markdown_cell(sheet.name()));
             out.push_str(" (");
-            out.push_str(sheet.status().label());
+            out.push_str(&escape_markdown_cell(&sheet.status_badge_text()));
             out.push_str(")\n\n");
             out.push_str(&sheet.report().render_markdown_with_options(md_opts));
         }
@@ -395,7 +490,7 @@ impl WorkbookDiffReport {
             let header_marker = DenseTable::new(vec![vec![
                 "@@@".to_string(),
                 sheet.name().to_string(),
-                sheet.status().label().to_string(),
+                sheet.status_badge_text(),
             ]]);
             let marker_line = write_csv_string(&header_marker, delimiter)?;
             out.push_str(&marker_line);
@@ -446,28 +541,40 @@ impl WorkbookDiffReport {
                 sheet.report().render_json()?
             };
             let escaped_name = escape_json_str(sheet.name());
+            let old_json = match sheet.old_name() {
+                Some(o) => format!("\"{}\"", escape_json_str(o)),
+                None => "null".to_string(),
+            };
+            let new_json = match sheet.new_name() {
+                Some(n) => format!("\"{}\"", escape_json_str(n)),
+                None => "null".to_string(),
+            };
             if pretty {
                 parts.push(format!(
-                    "    {{\n      \"name\": \"{escaped_name}\",\n      \"status\": \"{}\",\n      \"has_changes\": {},\n      \"diff\": {}\n    }}",
+                    "    {{\n      \"name\": \"{escaped_name}\",\n      \"old_name\": {old_json},\n      \"new_name\": {new_json},\n      \"status\": \"{}\",\n      \"is_moved\": {},\n      \"has_changes\": {},\n      \"diff\": {}\n    }}",
                     sheet.status().label(),
+                    sheet.is_moved(),
                     sheet.has_changes(),
                     diff_json
                 ));
             } else {
                 parts.push(format!(
-                    "{{\"name\":\"{escaped_name}\",\"status\":\"{}\",\"has_changes\":{},\"diff\":{diff_json}}}",
+                    "{{\"name\":\"{escaped_name}\",\"old_name\":{old_json},\"new_name\":{new_json},\"status\":\"{}\",\"is_moved\":{},\"has_changes\":{},\"diff\":{diff_json}}}",
                     sheet.status().label(),
+                    sheet.is_moved(),
                     sheet.has_changes(),
                 ));
             }
         }
         if pretty {
             Ok(format!(
-                "{{\n  \"has_changes\": {},\n  \"summary\": {{\n    \"total_sheets\": {},\n    \"unchanged_sheets\": {},\n    \"modified_sheets\": {},\n    \"added_sheets\": {},\n    \"deleted_sheets\": {},\n    \"empty_sheets\": {}\n  }},\n  \"sheets\": [\n{}\n  ]\n}}",
+                "{{\n  \"has_changes\": {},\n  \"summary\": {{\n    \"total_sheets\": {},\n    \"unchanged_sheets\": {},\n    \"modified_sheets\": {},\n    \"renamed_sheets\": {},\n    \"moved_sheets\": {},\n    \"added_sheets\": {},\n    \"deleted_sheets\": {},\n    \"empty_sheets\": {}\n  }},\n  \"sheets\": [\n{}\n  ]\n}}",
                 self.has_changes(),
                 self.summary.total_sheets,
                 self.summary.unchanged_sheets,
                 self.summary.modified_sheets,
+                self.summary.renamed_sheets,
+                self.summary.moved_sheets,
                 self.summary.added_sheets,
                 self.summary.deleted_sheets,
                 self.summary.empty_sheets,
@@ -475,11 +582,13 @@ impl WorkbookDiffReport {
             ))
         } else {
             Ok(format!(
-                "{{\"has_changes\":{},\"summary\":{{\"total_sheets\":{},\"unchanged_sheets\":{},\"modified_sheets\":{},\"added_sheets\":{},\"deleted_sheets\":{},\"empty_sheets\":{}}},\"sheets\":[{}]}}",
+                "{{\"has_changes\":{},\"summary\":{{\"total_sheets\":{},\"unchanged_sheets\":{},\"modified_sheets\":{},\"renamed_sheets\":{},\"moved_sheets\":{},\"added_sheets\":{},\"deleted_sheets\":{},\"empty_sheets\":{}}},\"sheets\":[{}]}}",
                 self.has_changes(),
                 self.summary.total_sheets,
                 self.summary.unchanged_sheets,
                 self.summary.modified_sheets,
+                self.summary.renamed_sheets,
+                self.summary.moved_sheets,
                 self.summary.added_sheets,
                 self.summary.deleted_sheets,
                 self.summary.empty_sheets,
@@ -487,6 +596,11 @@ impl WorkbookDiffReport {
             ))
         }
     }
+}
+
+fn unicode_width_exceeds(s: &str, max_width: usize) -> bool {
+    s.len() > max_width && pad_or_truncate_visual(s, max_width).ends_with('…')
+        || s.chars().count() > max_width
 }
 
 #[cfg(not(feature = "serde"))]
@@ -521,7 +635,10 @@ struct SerializedWorkbookDiff<'a> {
 #[derive(serde::Serialize)]
 struct SerializedSheetDiff<'a> {
     name: &'a str,
+    old_name: Option<&'a str>,
+    new_name: Option<&'a str>,
     status: SheetStatus,
+    is_moved: bool,
     has_changes: bool,
     diff: &'a StructuredDiff,
 }
@@ -534,7 +651,10 @@ impl<'a> SerializedWorkbookDiff<'a> {
             .iter()
             .map(|s| SerializedSheetDiff {
                 name: s.name(),
+                old_name: s.old_name(),
+                new_name: s.new_name(),
                 status: s.status(),
+                is_moved: s.is_moved(),
                 has_changes: s.has_changes(),
                 diff: s.structured_diff(),
             })
@@ -551,6 +671,39 @@ struct SheetPairTask<'a> {
     name: String,
     old_sheet: Option<&'a WorkbookSheet>,
     new_sheet: Option<&'a WorkbookSheet>,
+    is_renamed: bool,
+    is_moved: bool,
+    both_workbooks_present: bool,
+    single_sheet_total: bool,
+}
+
+/// Validates `options` across paired/single worksheets and executes multi-sheet workbook diffing.
+pub(crate) fn try_diff_workbooks(
+    old_wb: Option<&WorkbookData>,
+    new_wb: Option<&WorkbookData>,
+    options: &CompareOptions,
+) -> Result<WorkbookDiffReport, SheetSenseError> {
+    let old_sheets: &[WorkbookSheet] = old_wb.map_or(&[], |wb| wb.sheets.as_slice());
+    let new_sheets: &[WorkbookSheet] = new_wb.map_or(&[], |wb| wb.sheets.as_slice());
+
+    if old_sheets.is_empty() && new_sheets.is_empty() {
+        return Ok(WorkbookDiffReport::default());
+    }
+
+    let both_present = old_wb.is_some() && new_wb.is_some();
+    let tasks = pair_workbook_sheets(old_sheets, new_sheets, both_present, options);
+
+    // Validate explicit primary keys / epsilon against every non-empty worksheet pair before diffing.
+    let empty_tbl = DenseTable::empty();
+    for task in &tasks {
+        let l_tbl = task.old_sheet.map_or(&empty_tbl, |s| &s.table);
+        let r_tbl = task.new_sheet.map_or(&empty_tbl, |s| &s.table);
+        if !l_tbl.is_effectively_empty() || !r_tbl.is_effectively_empty() {
+            validate_options_for_tables(l_tbl, r_tbl, options)?;
+        }
+    }
+
+    Ok(execute_sheet_tasks(tasks, options))
 }
 
 /// Aligns worksheet tabs across `old_wb` and `new_wb`, short-circuits empty sheets,
@@ -567,8 +720,15 @@ pub(crate) fn diff_workbooks(
         return WorkbookDiffReport::default();
     }
 
-    let tasks = pair_workbook_sheets(old_sheets, new_sheets);
+    let both_present = old_wb.is_some() && new_wb.is_some();
+    let tasks = pair_workbook_sheets(old_sheets, new_sheets, both_present, options);
+    execute_sheet_tasks(tasks, options)
+}
 
+fn execute_sheet_tasks(
+    tasks: Vec<SheetPairTask<'_>>,
+    options: &CompareOptions,
+) -> WorkbookDiffReport {
     #[cfg(feature = "rayon")]
     let reports: Vec<SheetDiffReport> = {
         use rayon::prelude::*;
@@ -587,14 +747,59 @@ pub(crate) fn diff_workbooks(
     WorkbookDiffReport::from_sheets(reports)
 }
 
+fn build_cell_multiset(
+    table: &DenseTable,
+    options: &CompareOptions,
+) -> (HashMap<String, usize>, usize) {
+    let mut freq: HashMap<String, usize> = HashMap::default();
+    let mut total = 0usize;
+    let h = table.height();
+    let w = table.width();
+    for r in 0..h {
+        for c in 0..w {
+            let raw = table.cell(c, r).unwrap_or("");
+            let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+            if norm.trim().is_empty() {
+                continue;
+            }
+            *freq.entry(norm.into_owned()).or_insert(0) += 1;
+            total += 1;
+        }
+    }
+    (freq, total)
+}
+
+fn multiset_dice_similarity(
+    a: &(HashMap<String, usize>, usize),
+    b: &(HashMap<String, usize>, usize),
+) -> f64 {
+    if a.1 == 0 || b.1 == 0 {
+        return 0.0;
+    }
+    let (smaller, larger) = if a.0.len() <= b.0.len() {
+        (&a.0, &b.0)
+    } else {
+        (&b.0, &a.0)
+    };
+    let mut intersection = 0usize;
+    for (k, &cnt_s) in smaller {
+        if let Some(&cnt_l) = larger.get(k) {
+            intersection += cnt_s.min(cnt_l);
+        }
+    }
+    (2.0_f64 * (intersection as f64)) / ((a.1 + b.1) as f64)
+}
+
 fn pair_workbook_sheets<'a>(
     old_sheets: &'a [WorkbookSheet],
     new_sheets: &'a [WorkbookSheet],
+    both_workbooks_present: bool,
+    options: &CompareOptions,
 ) -> Vec<SheetPairTask<'a>> {
     let mut old_matched = vec![false; old_sheets.len()];
-    let mut right_units = Vec::with_capacity(new_sheets.len());
-    let mut matched_pairs = Vec::new();
+    let mut new_to_old: Vec<Option<(usize, bool)>> = vec![None; new_sheets.len()];
 
+    // Step 1: Lock exact same-name worksheet pairs first.
     for (new_idx, new_sheet) in new_sheets.iter().enumerate() {
         let matched_old = old_sheets
             .iter()
@@ -609,14 +814,101 @@ fn pair_workbook_sheets<'a>(
             if let Some(slot) = old_matched.get_mut(old_idx) {
                 *slot = true;
             }
+            new_to_old[new_idx] = Some((old_idx, false));
+        }
+    }
+
+    // Step 2: Deterministic content-similarity rename matching among remaining non-empty sheets.
+    // Only pairs `(old_idx, new_idx)` that are strictly unique mutual best matches above `> 0.5`
+    // are accepted; tied scores (e.g. Case 57) remain unpaired as deterministic Added + Deleted.
+    let unmatched_old: Vec<usize> = (0..old_sheets.len())
+        .filter(|&i| !old_matched[i] && !old_sheets[i].table.is_effectively_empty())
+        .collect();
+    let unmatched_new: Vec<usize> = (0..new_sheets.len())
+        .filter(|&j| new_to_old[j].is_none() && !new_sheets[j].table.is_effectively_empty())
+        .collect();
+
+    if !unmatched_old.is_empty() && !unmatched_new.is_empty() {
+        let old_multisets: Vec<(HashMap<String, usize>, usize)> = unmatched_old
+            .iter()
+            .map(|&i| build_cell_multiset(&old_sheets[i].table, options))
+            .collect();
+        let new_multisets: Vec<(HashMap<String, usize>, usize)> = unmatched_new
+            .iter()
+            .map(|&j| build_cell_multiset(&new_sheets[j].table, options))
+            .collect();
+
+        let n_o = unmatched_old.len();
+        let n_n = unmatched_new.len();
+        let mut scores = vec![0.0_f64; n_o * n_n];
+        for io in 0..n_o {
+            for jn in 0..n_n {
+                scores[io * n_n + jn] =
+                    multiset_dice_similarity(&old_multisets[io], &new_multisets[jn]);
+            }
+        }
+
+        for io in 0..n_o {
+            let mut best_jn = None;
+            let mut best_score = 0.0_f64;
+            let mut tied_on_old = false;
+            for jn in 0..n_n {
+                let s = scores[io * n_n + jn];
+                if s > best_score + 1e-12 {
+                    best_score = s;
+                    best_jn = Some(jn);
+                    tied_on_old = false;
+                } else if (s - best_score).abs() <= 1e-12 && best_jn.is_some() {
+                    tied_on_old = true;
+                }
+            }
+
+            if tied_on_old || best_score <= SHEET_RENAME_SIMILARITY_THRESHOLD {
+                continue;
+            }
+            let Some(jn) = best_jn else {
+                continue;
+            };
+
+            // Check strict uniqueness from the new sheet's perspective as well.
+            let mut unique_on_new = true;
+            for other_io in 0..n_o {
+                if other_io == io {
+                    continue;
+                }
+                if scores[other_io * n_n + jn] + 1e-12 >= best_score {
+                    unique_on_new = false;
+                    break;
+                }
+            }
+            if unique_on_new {
+                let old_idx = unmatched_old[io];
+                let new_idx = unmatched_new[jn];
+                old_matched[old_idx] = true;
+                new_to_old[new_idx] = Some((old_idx, true));
+            }
+        }
+    }
+
+    let mut right_units = Vec::with_capacity(new_sheets.len());
+    let mut matched_pairs = Vec::new();
+    let mut rename_pair_lookup: HashMap<(usize, usize), bool> = HashMap::default();
+
+    for (new_idx, entry) in new_to_old.iter().copied().enumerate() {
+        if let Some((old_idx, is_renamed)) = entry {
             matched_pairs.push((old_idx, new_idx));
+            rename_pair_lookup.insert((old_idx, new_idx), is_renamed);
             right_units.push(Unit::matched(old_idx, new_idx));
         } else {
             right_units.push(Unit::inserted(new_idx));
         }
     }
 
-    let moved_pair_flags = detect_moved_pairs(&matched_pairs);
+    let moved_pair_flags = if options.ordered {
+        detect_moved_pairs(&matched_pairs)
+    } else {
+        vec![false; matched_pairs.len()]
+    };
     let mut pair_cursor = 0usize;
     let mut remotes = Vec::with_capacity(right_units.len());
     for unit in right_units {
@@ -635,12 +927,19 @@ fn pair_workbook_sheets<'a>(
         .filter_map(|(old_idx, &matched)| (!matched).then_some(Unit::deleted(old_idx)))
         .collect();
 
-    let (unified_units, _) = stationary_barrier_merge(&remotes, &locals);
+    let (unified_units, unified_moved) = stationary_barrier_merge(&remotes, &locals);
+    let single_sheet_total = unified_units.len() == 1;
 
     let mut tasks = Vec::with_capacity(unified_units.len());
-    for unit in unified_units {
+    for (u_idx, unit) in unified_units.into_iter().enumerate() {
         let old_sheet = unit.left.and_then(|idx| old_sheets.get(idx));
         let new_sheet = unit.right.and_then(|idx| new_sheets.get(idx));
+        let is_moved = unified_moved.get(u_idx).copied().unwrap_or(false);
+        let is_renamed = unit
+            .left
+            .zip(unit.right)
+            .and_then(|pair| rename_pair_lookup.get(&pair).copied())
+            .unwrap_or(false);
         let name = new_sheet
             .or(old_sheet)
             .map_or_else(String::new, |s| s.name.clone());
@@ -648,51 +947,103 @@ fn pair_workbook_sheets<'a>(
             name,
             old_sheet,
             new_sheet,
+            is_renamed,
+            is_moved,
+            both_workbooks_present,
+            single_sheet_total,
         });
     }
     tasks
 }
 
 fn diff_single_sheet_task(task: SheetPairTask<'_>, options: &CompareOptions) -> SheetDiffReport {
-    let old_empty = task
-        .old_sheet
-        .is_none_or(|s| s.table.is_effectively_empty());
-    let new_empty = task
-        .new_sheet
-        .is_none_or(|s| s.table.is_effectively_empty());
-
-    // Short-circuit when both sides are absent or effectively empty.
-    if old_empty && new_empty {
-        return SheetDiffReport::new(
-            task.name,
-            SheetStatus::Empty,
-            TableDiffReport::empty(options.clone()),
-        );
-    }
-
     match (task.old_sheet, task.new_sheet) {
         (Some(old_s), Some(new_s)) => {
+            let old_empty = old_s.table.is_effectively_empty();
+            let new_empty = new_s.table.is_effectively_empty();
+            if old_empty && new_empty && !task.is_renamed {
+                return SheetDiffReport::new_with_meta(
+                    task.name,
+                    Some(old_s.name.clone()),
+                    Some(new_s.name.clone()),
+                    SheetStatus::Empty,
+                    task.is_moved,
+                    TableDiffReport::empty(options.clone()),
+                );
+            }
             let report = TableDiffReport::from_tables(&old_s.table, &new_s.table, options.clone());
-            let status = if report.has_changes() {
+            let status = if task.is_renamed {
+                SheetStatus::Renamed
+            } else if report.has_changes() {
                 SheetStatus::Modified
             } else {
                 SheetStatus::Unchanged
             };
-            SheetDiffReport::new(task.name, status, report)
+            SheetDiffReport::new_with_meta(
+                task.name,
+                Some(old_s.name.clone()),
+                Some(new_s.name.clone()),
+                status,
+                task.is_moved,
+                report,
+            )
         }
         (None, Some(new_s)) => {
+            if new_s.table.is_effectively_empty()
+                && !task.both_workbooks_present
+                && !task.single_sheet_total
+            {
+                return SheetDiffReport::new_with_meta(
+                    task.name,
+                    None,
+                    Some(new_s.name.clone()),
+                    SheetStatus::Empty,
+                    false,
+                    TableDiffReport::empty(options.clone()),
+                );
+            }
             let empty = DenseTable::empty();
             let report = TableDiffReport::from_tables(&empty, &new_s.table, options.clone());
-            SheetDiffReport::new(task.name, SheetStatus::Added, report)
+            SheetDiffReport::new_with_meta(
+                task.name,
+                None,
+                Some(new_s.name.clone()),
+                SheetStatus::Added,
+                false,
+                report,
+            )
         }
         (Some(old_s), None) => {
+            if old_s.table.is_effectively_empty()
+                && !task.both_workbooks_present
+                && !task.single_sheet_total
+            {
+                return SheetDiffReport::new_with_meta(
+                    task.name,
+                    Some(old_s.name.clone()),
+                    None,
+                    SheetStatus::Empty,
+                    false,
+                    TableDiffReport::empty(options.clone()),
+                );
+            }
             let empty = DenseTable::empty();
             let report = TableDiffReport::from_tables(&old_s.table, &empty, options.clone());
-            SheetDiffReport::new(task.name, SheetStatus::Deleted, report)
+            SheetDiffReport::new_with_meta(
+                task.name,
+                Some(old_s.name.clone()),
+                None,
+                SheetStatus::Deleted,
+                false,
+                report,
+            )
         }
-        (None, None) => SheetDiffReport::new(
+        (None, None) => SheetDiffReport::new_with_meta(
             task.name,
+            None,
+            None,
             SheetStatus::Empty,
+            false,
             TableDiffReport::empty(options.clone()),
         ),
     }
