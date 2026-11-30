@@ -47,6 +47,9 @@ jobs:
           cargo check -p sheetsense-core --no-default-features
           cargo check -p sheetsense --no-default-features
 
+      - name: Verify crates.io workspace packaging (dry-run)
+        run: cargo publish --workspace --dry-run --locked
+
   msrv:
     name: MSRV Check (Rust 1.89)
     runs-on: ubuntu-latest

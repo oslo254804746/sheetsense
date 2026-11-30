@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/sheetsense"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["algorithms", "parser-implementations", "text-processing"]
 description = "Intelligent CSV/TSV/Excel structural diff SDK for Rust"
 
 [features]

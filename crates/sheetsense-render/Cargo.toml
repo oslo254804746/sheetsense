@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/sheetsense-render"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["text-processing", "command-line-utilities"]
 description = "Highlighter, HTML, CJK-aligned ANSI, Markdown, and JSON renderers for SheetSense"
 
 [dependencies]

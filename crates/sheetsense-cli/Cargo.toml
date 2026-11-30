@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/sheetsense-cli"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing"]
 description = "Command-line tabular diff tool and Git diff driver powered by SheetSense"
 
 [[bin]]

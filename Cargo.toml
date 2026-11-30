@@ -14,6 +14,7 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/oslo254804746/sheetsense"
+keywords = ["csv", "excel", "diff", "table", "daff"]
 
 [workspace.dependencies]
 sheetsense-core = { path = "crates/sheetsense-core", version = "0.1.0" }

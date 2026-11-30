@@ -1,6 +1,8 @@
 # SheetSense
 
-[![CI](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml)
+[![CI](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml/badge.svg)](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/sheetsense.svg)](https://crates.io/crates/sheetsense)
+[![Docs.rs](https://docs.rs/sheetsense/badge.svg)](https://docs.rs/sheetsense)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -8,8 +10,8 @@
 
 与基于文本行的传统 `diff` 不同，SheetSense 在二维表格语义层执行**四阶段行列联合对齐**。面对插删行、插删列、列重命名、重复列名、游戏配置表（Luban `##` 多行冻结表头）、工作表重命名/重排以及整块行/列跨区移动时，仅精准高亮真正发生变化的单元格，彻底消除整片错位标红噪音。
 
-- 📘 **详细使用指南与 SDK 手册**：[docs/usage.md](docs/usage.md)
-- 📐 **架构与四阶段对齐算法规格书**：[docs/sheetsense-spec.md](docs/sheetsense-spec.md)
+- 📘 **详细使用指南与 SDK 手册**：[docs/usage.md](https://github.com/oslo254804746/sheetsense/blob/main/docs/usage.md)
+- 📐 **架构与四阶段对齐算法规格书**：[docs/sheetsense-spec.md](https://github.com/oslo254804746/sheetsense/blob/main/docs/sheetsense-spec.md)
 
 ---
 
@@ -26,13 +28,13 @@
 ### 2. 多源编码自愈与流式 Excel 解析（`sheetsense-io`）
 - **自动编码探测与严格模式**：`UTF-8 BOM` -> `UTF-16 LE/BE BOM` -> 严格 `UTF-8` -> `GB18030` / `GBK` 无损兜底，同时支持 `--encoding` 显式指定与 `--strict-encoding` 损坏字节拦截。
 - **CSV / TSV 安全解析**：与 RFC 4180 解析器严格一致的引号感知分隔符嗅探（`,`, `\t`, `;`, `|`）及 `-d` / `--delimiter` 显式覆盖；锯齿行流式校验矩形上限后安全补齐。
-- **纯 Rust Excel 流式值级解析**：基于 `calamine` 解析 `.xlsx`、`.xlsm`、`.xls`、`.xlsb`、`.ods`；流式扫描非空单元格边界（防御 `XFD1048576` 稀疏超大空白区 OOM），`--sheet` 按需只读目标工作表；比对工作簿保存的**公式缓存计算值**（`<v>`）与规范化数据值。
+- **纯 Rust Excel 流式值级解析**：基于 `calamine` 解析 `.xlsx`、`.xlsm`、`.xls`、`.xlsb`、`.ods`；打开前执行容器/共享字符串表/流式维度安全预检与非空边界扫描（防御 `XFD1048576` 稀疏超大空白区与畸形 OLE2/ZIP 炸弹），`--sheet` 按需只读目标工作表；比对工作簿保存的**公式缓存计算值**（`<v>`）与规范化数据值。
 
 ### 3. 人性化多格式渲染引擎（`sheetsense-render`）
 - **ANSI 终端彩色表格**：采用 $\mu + 2\sigma$ 智能列宽分配与 `unicode-width` 中日韩宽字符/Emoji 精确视觉宽度对齐（剥离控制序列与 Unicode Bidi 方向覆盖符）；超宽表自动切换紧凑流式卡片视图并严格遵守总宽度预算。
-- **HTML 独立网页与嵌入片段**：内置吸顶冻结表头（Sticky Header）、严格 HTML 转义与工作表标题控制符清洗、裸 `\r`（`␍`）/零宽字符（`[U+XXXX]`）与 Unicode 空白可视化，以及字符级 `<del>` / `<ins>` 高亮。
-- **Daff Highlighter（CSV / TSV）**：默认输出（`HighlighterOptions::default()`，`extended_markers: false`）与 `daff 1.4.2 patch` 100% 无损兼容，支持 `@:@`、`!`、`@@`、`+`（新增列填充含空串）、`+++`、`---`、`->`/`-->`（含移动且修改行，单遍动态升级防冲突箭头）、`:`、`...`（在 `+++` 行或移动列上自动禁用列折叠以保证无损回放）；同时通过 `HighlighterOptions { extended_markers: true, .. }`（及 ANSI/HTML/Markdown 人类可读视图）提供 `@`/`@+++`/`@---`/`@->`/`@+` 副表头标记与 `:->` 移动修改扩展标记。
-- **Markdown & JSON**：对管道符、HTML 实体/标签及内联强调语法做完整字面转义的 GFM 表格，以及结构化 JSON 输出。
+- **HTML 独立网页与嵌入片段**：内置吸顶冻结表头（Sticky Header）、严格 HTML 转义与控制符/Bidi 覆盖符防护、裸 `\r`（`␍`）/零宽字符（`[U+XXXX]`）与 Unicode 空白可视化，以及字符级 `<del>` / `<ins>` 高亮。
+- **Daff Highlighter（CSV / TSV）**：默认输出（`HighlighterOptions::default()`，`extended_markers: false`）与 `daff 1.4.2 patch` 100% 无损兼容，支持 `!`、`@@`、`+`（新增列填充含空串）、`+++`、`---`、`->`/`-->`（含移动且修改行，单遍动态升级防冲突箭头）、`:`、`...`（在 `+++` 行或移动列上自动禁用列折叠以保证无损回放）及可选双管理列 `@:@` 坐标模式；同时通过 `HighlighterOptions { extended_markers: true, .. }`（及 ANSI/HTML/Markdown 人类可读视图）提供 `@`/`@+++`/`@---`/`@->`/`@+` 副表头标记与 `:->` 移动修改扩展标记。
+- **Markdown & JSON**：对管道符、HTML 实体/标签、控制符/Bidi 及内联强调语法做完整字面转义的 GFM 表格，以及结构化 JSON 输出。
 
 ---
 
@@ -60,8 +62,11 @@ sheetsense/
 环境要求：**Rust 1.89+**（纯 Rust 编译，无需安装任何 C/C++ 库或外部二进制依赖）。
 
 ```bash
-# 克隆仓库并安装命令行工具
-git clone -b dev https://github.com/oslo254804746/sheetsense.git
+# 直接从 crates.io 安装命令行工具 `sheetsense`
+cargo install sheetsense-cli
+
+# 或从源码克隆构建安装
+git clone https://github.com/oslo254804746/sheetsense.git
 cd sheetsense
 cargo install --path crates/sheetsense-cli
 
@@ -74,13 +79,13 @@ sheetsense --help
 
 ```toml
 [dependencies]
-sheetsense = { git = "https://github.com/oslo254804746/sheetsense.git", branch = "dev" }
+sheetsense = "0.1"
 ```
 
 > 若在 `wasm32-unknown-unknown` 等纯内存环境只需核心对齐算法，可单独引入 `sheetsense-core`：
 > ```toml
 > [dependencies]
-> sheetsense-core = { git = "https://github.com/oslo254804746/sheetsense.git", branch = "dev" }
+> sheetsense-core = "0.1"
 > ```
 
 ---
@@ -220,7 +225,7 @@ fn inspect_workbooks(
 }
 ```
 
-更多高级用法（自定义零拷贝 `TableView`、渲染参数定制、Highlighter 符号字典与完整 CLI 参数说明）请参阅 **[docs/usage.md](docs/usage.md)**。
+更多高级用法（自定义零拷贝 `TableView`、渲染参数定制、Highlighter 符号字典与完整 CLI 参数说明）请参阅 **[docs/usage.md](https://github.com/oslo254804746/sheetsense/blob/main/docs/usage.md)**。
 
 ---
 

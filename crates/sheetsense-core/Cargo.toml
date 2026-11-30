@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/sheetsense-core"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["algorithms", "data-structures", "text-processing"]
 description = "Zero-IO pure Rust tabular diff and alignment core engine for SheetSense"
 
 [features]
