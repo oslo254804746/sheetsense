@@ -12,7 +12,8 @@ use crate::folding::{
 /// Options controlling Daff-compatible Highlighter table construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HighlighterOptions {
-    /// Always emit the top `@:@` index row even when a `@@` header row is present.
+    /// Emit Coopy/Daff `--index` dual-management-column coordinates (`@:@` at `(0, 0)`,
+    /// `left:right` row coordinates in column `0`, and row action markers in column `1`).
     pub always_include_index_row: bool,
     /// Emit SheetSense extended markers (`@` / `@+++` / `@---` / `@->` / `@+` on secondary
     /// frozen metadata header rows and `:->` on moved+modified rows) instead of strict
@@ -22,10 +23,10 @@ pub struct HighlighterOptions {
     pub extended_markers: bool,
 }
 
-/// Action marker placed in column `0` of each row in a Highlighter diff table.
+/// Action marker placed in the action column of each row in a Highlighter diff table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HighlighterRowTag {
-    /// Top-left index marker row (`"@:@"`), automatically included on headerless diffs.
+    /// Top-left index coordinate row (`"@:@"`), emitted when `HighlighterOptions::always_include_index_row` is `true`.
     IndexHeader,
     /// Column schema action row (`"!"`), emitted when columns are added, deleted, renamed, or moved.
     ColumnSchema,
@@ -64,7 +65,7 @@ pub enum HighlighterRowTag {
 }
 
 impl HighlighterRowTag {
-    /// Returns the string representation rendered into column `0` of the Highlighter table.
+    /// Returns the string representation rendered into the action column of the Highlighter table.
     #[inline]
     pub fn as_str(&self) -> &str {
         match self {
@@ -89,7 +90,7 @@ impl HighlighterRowTag {
 pub struct HighlighterOutput {
     /// Collision-free transition arrow (`"->"`, `"-->"`, `"--->"`, ...) used in this diff.
     pub arrow: String,
-    /// Rectangular table including column `0` action markers and all visible data/elided columns.
+    /// Rectangular table including action markers (plus coordinate column when `always_include_index_row` is `true`) and all visible data/elided columns.
     pub table: DenseTable,
     /// Row-level semantic tags aligned 1-to-1 with the rows of `table`.
     pub row_tags: Vec<HighlighterRowTag>,
@@ -98,6 +99,365 @@ pub struct HighlighterOutput {
 /// Builds a Daff-compatible [`HighlighterOutput`] using default [`HighlighterOptions`].
 pub fn build_highlighter(diff: &StructuredDiff, options: &CompareOptions) -> HighlighterOutput {
     build_highlighter_with_options(diff, options, &HighlighterOptions::default())
+}
+
+fn excel_col_label(mut idx: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push(char::from(b'A' + (idx % 26) as u8));
+        if idx < 26 {
+            break;
+        }
+        idx = (idx / 26) - 1;
+    }
+    chars.iter().rev().collect()
+}
+
+fn format_col_coord(col: Option<&ColumnDiff>) -> String {
+    let Some(c) = col else {
+        return "-:-".to_string();
+    };
+    let l = c.unit.left.map_or_else(|| "-".to_string(), excel_col_label);
+    let r = c
+        .unit
+        .right
+        .map_or_else(|| "-".to_string(), excel_col_label);
+    format!("{l}:{r}")
+}
+
+fn format_row_coord(row: &RowDiff) -> String {
+    if row.kind == RowKind::Header {
+        return String::new();
+    }
+    let l = row
+        .unit
+        .left
+        .map_or_else(|| "-".to_string(), |idx| idx.saturating_add(1).to_string());
+    let r = row
+        .unit
+        .right
+        .map_or_else(|| "-".to_string(), |idx| idx.saturating_add(1).to_string());
+    format!("{l}:{r}")
+}
+
+fn cell_left_value(cell: Option<&CellDiff>) -> Option<&str> {
+    match cell {
+        Some(CellDiff::Unchanged(s) | CellDiff::Deleted(s)) => Some(s.as_str()),
+        Some(CellDiff::Modified { old, .. }) => Some(old.as_str()),
+        Some(CellDiff::Inserted(_) | CellDiff::Absent) | None => None,
+    }
+}
+
+fn cell_right_value(cell: Option<&CellDiff>) -> Option<&str> {
+    match cell {
+        Some(CellDiff::Unchanged(s) | CellDiff::Inserted(s)) => Some(s.as_str()),
+        Some(CellDiff::Modified { new, .. }) => Some(new.as_str()),
+        Some(CellDiff::Deleted(_) | CellDiff::Absent) | None => None,
+    }
+}
+
+fn push_with_optional_coord(
+    rows_out: &mut Vec<Vec<String>>,
+    row_tags: &mut Vec<HighlighterRowTag>,
+    with_index_col: bool,
+    coord: String,
+    tag: HighlighterRowTag,
+    payload: Vec<String>,
+) {
+    let mut row_cells = Vec::with_capacity(payload.len() + 1 + usize::from(with_index_col));
+    if with_index_col {
+        row_cells.push(coord);
+    }
+    row_cells.push(tag.as_str().to_string());
+    row_cells.extend(payload);
+    row_tags.push(tag);
+    rows_out.push(row_cells);
+}
+
+fn try_build_headerless_daff_patch_compatible(
+    diff: &StructuredDiff,
+    arrow: &str,
+    with_index_col: bool,
+) -> Option<HighlighterOutput> {
+    if diff.rows.is_empty() || diff.columns.is_empty() {
+        return None;
+    }
+
+    let num_cols = diff.columns.len();
+    let all_inserted = diff
+        .rows
+        .iter()
+        .all(|r| r.unit.left.is_none() && r.unit.right.is_some());
+    let all_deleted = diff
+        .rows
+        .iter()
+        .all(|r| r.unit.left.is_some() && r.unit.right.is_none());
+
+    let mut rows_out: Vec<Vec<String>> = Vec::with_capacity(diff.rows.len() + 2);
+    let mut row_tags: Vec<HighlighterRowTag> = Vec::with_capacity(diff.rows.len() + 2);
+
+    if with_index_col {
+        let mut idx_row = Vec::with_capacity(num_cols + 2);
+        idx_row.push("@:@".to_string());
+        idx_row.push(String::new());
+        for c_idx in 0..num_cols {
+            idx_row.push(format_col_coord(diff.columns.get(c_idx)));
+        }
+        row_tags.push(HighlighterRowTag::IndexHeader);
+        rows_out.push(idx_row);
+    }
+
+    if all_inserted {
+        let r0_pos = diff
+            .rows
+            .iter()
+            .position(|r| r.unit.right == Some(0))
+            .unwrap_or(0);
+        if diff.columns.iter().any(ColumnDiff::has_schema_change) {
+            let schema_payload: Vec<String> = diff
+                .columns
+                .iter()
+                .map(format_column_schema_marker)
+                .collect();
+            push_with_optional_coord(
+                &mut rows_out,
+                &mut row_tags,
+                with_index_col,
+                String::new(),
+                HighlighterRowTag::ColumnSchema,
+                schema_payload,
+            );
+        }
+        let hdr_payload: Vec<String> = (0..num_cols)
+            .map(|c| {
+                cell_right_value(diff.rows[r0_pos].cells.get(c))
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        push_with_optional_coord(
+            &mut rows_out,
+            &mut row_tags,
+            with_index_col,
+            String::new(),
+            HighlighterRowTag::Header,
+            hdr_payload,
+        );
+        for (idx, row) in diff.rows.iter().enumerate() {
+            if idx == r0_pos {
+                continue;
+            }
+            let payload: Vec<String> = (0..num_cols)
+                .map(|c| format_data_cell(row.cells.get(c), arrow))
+                .collect();
+            push_with_optional_coord(
+                &mut rows_out,
+                &mut row_tags,
+                with_index_col,
+                format_row_coord(row),
+                HighlighterRowTag::Inserted,
+                payload,
+            );
+        }
+        return Some(HighlighterOutput {
+            arrow: arrow.to_string(),
+            table: DenseTable::new(rows_out),
+            row_tags,
+        });
+    }
+
+    if all_deleted {
+        let l0_pos = diff
+            .rows
+            .iter()
+            .position(|r| r.unit.left == Some(0))
+            .unwrap_or(0);
+        if diff.columns.iter().any(ColumnDiff::has_schema_change) {
+            let schema_payload: Vec<String> = diff
+                .columns
+                .iter()
+                .map(format_column_schema_marker)
+                .collect();
+            push_with_optional_coord(
+                &mut rows_out,
+                &mut row_tags,
+                with_index_col,
+                String::new(),
+                HighlighterRowTag::ColumnSchema,
+                schema_payload,
+            );
+        }
+        let hdr_payload: Vec<String> = (0..num_cols)
+            .map(|c| {
+                cell_left_value(diff.rows[l0_pos].cells.get(c))
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        push_with_optional_coord(
+            &mut rows_out,
+            &mut row_tags,
+            with_index_col,
+            String::new(),
+            HighlighterRowTag::Header,
+            hdr_payload,
+        );
+        for (idx, row) in diff.rows.iter().enumerate() {
+            if idx == l0_pos {
+                continue;
+            }
+            let payload: Vec<String> = (0..num_cols)
+                .map(|c| format_data_cell(row.cells.get(c), arrow))
+                .collect();
+            push_with_optional_coord(
+                &mut rows_out,
+                &mut row_tags,
+                with_index_col,
+                format_row_coord(row),
+                HighlighterRowTag::Deleted,
+                payload,
+            );
+        }
+        return Some(HighlighterOutput {
+            arrow: arrow.to_string(),
+            table: DenseTable::new(rows_out),
+            row_tags,
+        });
+    }
+
+    let l0_pos = diff.rows.iter().position(|r| r.unit.left == Some(0))?;
+    let r0_pos = diff.rows.iter().position(|r| r.unit.right == Some(0))?;
+
+    let mut seen_pre = std::collections::HashSet::with_capacity(num_cols);
+    let mut seen_post = std::collections::HashSet::with_capacity(num_cols);
+    let mut l0_vals: Vec<&str> = Vec::with_capacity(num_cols);
+    let mut r0_vals: Vec<&str> = Vec::with_capacity(num_cols);
+
+    for (c_idx, col) in diff.columns.iter().enumerate() {
+        let lv = cell_left_value(diff.rows[l0_pos].cells.get(c_idx)).unwrap_or("");
+        let rv = cell_right_value(diff.rows[r0_pos].cells.get(c_idx)).unwrap_or("");
+        if col.status != ColumnStatus::Inserted && (lv.is_empty() || !seen_pre.insert(lv)) {
+            return None;
+        }
+        if col.status != ColumnStatus::Deleted && (rv.is_empty() || !seen_post.insert(rv)) {
+            return None;
+        }
+        l0_vals.push(lv);
+        r0_vals.push(rv);
+    }
+
+    let mut schema_markers: Vec<String> = Vec::with_capacity(num_cols);
+    for (c_idx, col) in diff.columns.iter().enumerate() {
+        let marker = match col.status {
+            ColumnStatus::Inserted => "+++".to_string(),
+            ColumnStatus::Deleted => "---".to_string(),
+            ColumnStatus::Renamed | ColumnStatus::Unchanged => {
+                let lv = l0_vals[c_idx];
+                let rv = r0_vals[c_idx];
+                if lv != rv {
+                    if col.is_moved {
+                        format!(":({lv})")
+                    } else {
+                        format!("({lv})")
+                    }
+                } else if col.is_moved {
+                    ":".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        schema_markers.push(marker);
+    }
+
+    if schema_markers.iter().any(|m| !m.is_empty()) {
+        push_with_optional_coord(
+            &mut rows_out,
+            &mut row_tags,
+            with_index_col,
+            String::new(),
+            HighlighterRowTag::ColumnSchema,
+            schema_markers,
+        );
+    }
+
+    let hdr_payload: Vec<String> = diff
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(c_idx, col)| {
+            if col.status == ColumnStatus::Deleted {
+                l0_vals[c_idx].to_string()
+            } else {
+                r0_vals[c_idx].to_string()
+            }
+        })
+        .collect();
+    push_with_optional_coord(
+        &mut rows_out,
+        &mut row_tags,
+        with_index_col,
+        String::new(),
+        HighlighterRowTag::Header,
+        hdr_payload,
+    );
+
+    for (idx, row) in diff.rows.iter().enumerate() {
+        if l0_pos == r0_pos && idx == l0_pos {
+            continue;
+        }
+        if idx == l0_pos {
+            if row.unit.right.is_some() {
+                let payload: Vec<String> = (0..num_cols)
+                    .map(|c| cell_right_value(row.cells.get(c)).unwrap_or("").to_string())
+                    .collect();
+                push_with_optional_coord(
+                    &mut rows_out,
+                    &mut row_tags,
+                    with_index_col,
+                    format_row_coord(row),
+                    HighlighterRowTag::Inserted,
+                    payload,
+                );
+            }
+            continue;
+        }
+        if idx == r0_pos {
+            if row.unit.left.is_some() {
+                let payload: Vec<String> = (0..num_cols)
+                    .map(|c| cell_left_value(row.cells.get(c)).unwrap_or("").to_string())
+                    .collect();
+                push_with_optional_coord(
+                    &mut rows_out,
+                    &mut row_tags,
+                    with_index_col,
+                    format_row_coord(row),
+                    HighlighterRowTag::Deleted,
+                    payload,
+                );
+            }
+            continue;
+        }
+
+        let tag = classify_row_tag(row, false, arrow, false);
+        let payload: Vec<String> = (0..num_cols)
+            .map(|c| format_data_cell(row.cells.get(c), arrow))
+            .collect();
+        push_with_optional_coord(
+            &mut rows_out,
+            &mut row_tags,
+            with_index_col,
+            format_row_coord(row),
+            tag,
+            payload,
+        );
+    }
+
+    Some(HighlighterOutput {
+        arrow: arrow.to_string(),
+        table: DenseTable::new(rows_out),
+        row_tags,
+    })
 }
 
 /// Builds a Daff-compatible [`HighlighterOutput`] directly from [`StructuredDiff`] in memory,
@@ -116,30 +476,46 @@ pub fn build_highlighter_with_options(
     }
 
     let arrow = compute_collision_free_arrow(diff);
+    let has_header = diff.rows.iter().any(|r| r.kind == RowKind::Header);
+
+    if !has_header && !hl_opts.extended_markers {
+        if let Some(projected) = try_build_headerless_daff_patch_compatible(
+            diff,
+            &arrow,
+            hl_opts.always_include_index_row,
+        ) {
+            return projected;
+        }
+    }
+
     let vis_cols = compute_visible_cols(diff, options);
     let vis_rows = compute_visible_rows_for_highlighter(diff, options);
 
     let has_col_schema_change = diff.columns.iter().any(ColumnDiff::has_schema_change);
-    let has_header = diff.rows.iter().any(|r| r.kind == RowKind::Header);
-    let include_index_row =
-        hl_opts.always_include_index_row || (!has_header && diff.summary.has_changes());
+    let with_index_col = hl_opts.always_include_index_row;
 
     let estimated_rows = vis_rows
         .len()
-        .saturating_add(usize::from(include_index_row))
+        .saturating_add(usize::from(with_index_col))
         .saturating_add(usize::from(has_col_schema_change));
-    let out_width = vis_cols.len().saturating_add(1);
+    let out_width = vis_cols
+        .len()
+        .saturating_add(1)
+        .saturating_add(usize::from(with_index_col));
 
     let mut rows_out: Vec<Vec<String>> = Vec::with_capacity(estimated_rows);
     let mut row_tags: Vec<HighlighterRowTag> = Vec::with_capacity(estimated_rows);
 
-    if include_index_row {
+    if with_index_col {
         let tag = HighlighterRowTag::IndexHeader;
         let mut row_cells = Vec::with_capacity(out_width);
         row_cells.push(tag.as_str().to_string());
+        row_cells.push(String::new());
         for col_item in &vis_cols {
             match col_item {
-                VisibleItem::Index(_) => row_cells.push(String::new()),
+                VisibleItem::Index(c_idx) => {
+                    row_cells.push(format_col_coord(diff.columns.get(*c_idx)));
+                }
                 VisibleItem::Elided { .. } => row_cells.push("...".to_string()),
             }
         }
@@ -148,36 +524,40 @@ pub fn build_highlighter_with_options(
     }
 
     if has_col_schema_change {
-        let tag = HighlighterRowTag::ColumnSchema;
-        let mut row_cells = Vec::with_capacity(out_width);
-        row_cells.push(tag.as_str().to_string());
+        let mut payload = Vec::with_capacity(vis_cols.len());
         for col_item in &vis_cols {
             match col_item {
-                VisibleItem::Elided { .. } => row_cells.push("...".to_string()),
+                VisibleItem::Elided { .. } => payload.push("...".to_string()),
                 VisibleItem::Index(c_idx) => {
                     let marker = match diff.columns.get(*c_idx) {
                         Some(col) => format_column_schema_marker(col),
                         None => String::new(),
                     };
-                    row_cells.push(marker);
+                    payload.push(marker);
                 }
             }
         }
-        row_tags.push(tag);
-        rows_out.push(row_cells);
+        push_with_optional_coord(
+            &mut rows_out,
+            &mut row_tags,
+            with_index_col,
+            String::new(),
+            HighlighterRowTag::ColumnSchema,
+            payload,
+        );
     }
 
     for row_item in &vis_rows {
         match row_item {
             VisibleItem::Elided { .. } => {
-                let tag = HighlighterRowTag::Elided;
-                let mut row_cells = Vec::with_capacity(out_width);
-                row_cells.push(tag.as_str().to_string());
-                for _ in &vis_cols {
-                    row_cells.push("...".to_string());
-                }
-                row_tags.push(tag);
-                rows_out.push(row_cells);
+                push_with_optional_coord(
+                    &mut rows_out,
+                    &mut row_tags,
+                    with_index_col,
+                    "...".to_string(),
+                    HighlighterRowTag::Elided,
+                    vec!["...".to_string(); vis_cols.len()],
+                );
             }
             VisibleItem::Index(r_idx) => {
                 let Some(row) = diff.rows.get(*r_idx) else {
@@ -189,12 +569,10 @@ pub fn build_highlighter_with_options(
                 };
                 let tag = classify_row_tag(row, is_key_row, &arrow, hl_opts.extended_markers);
 
-                let mut row_cells = Vec::with_capacity(out_width);
-                row_cells.push(tag.as_str().to_string());
-
+                let mut payload = Vec::with_capacity(vis_cols.len());
                 for col_item in &vis_cols {
                     match col_item {
-                        VisibleItem::Elided { .. } => row_cells.push("...".to_string()),
+                        VisibleItem::Elided { .. } => payload.push("...".to_string()),
                         VisibleItem::Index(c_idx) => {
                             let cell_str = if row.kind == RowKind::Header {
                                 format_header_cell(
@@ -206,13 +584,19 @@ pub fn build_highlighter_with_options(
                             } else {
                                 format_data_cell(row.cells.get(*c_idx), &arrow)
                             };
-                            row_cells.push(cell_str);
+                            payload.push(cell_str);
                         }
                     }
                 }
 
-                row_tags.push(tag);
-                rows_out.push(row_cells);
+                push_with_optional_coord(
+                    &mut rows_out,
+                    &mut row_tags,
+                    with_index_col,
+                    format_row_coord(row),
+                    tag,
+                    payload,
+                );
             }
         }
     }
@@ -606,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn test_headerless_diff_emits_at_index_row() {
+    fn test_headerless_diff_synthesizes_daff_patch_header_and_dual_col_index_mode() {
         let left = make_table(&[
             &["0", "zero", "5"],
             &["1", "alpha", "10"],
@@ -625,15 +1009,28 @@ mod tests {
         let diff = compare_tables(&left, &right, &opts).structured;
         let hl = build_highlighter(&diff, &opts);
 
-        assert_eq!(hl.row_tags.first(), Some(&HighlighterRowTag::IndexHeader));
-        assert_eq!(hl.table.cell(0, 0), Some("@:@"));
-        assert_eq!(hl.table.cell(1, 0), Some(""));
+        // Default mode synthesizes `!` + `@@` without bogus single-column `@:@` so `daff patch` replays cleanly
+        assert_eq!(hl.row_tags.first(), Some(&HighlighterRowTag::ColumnSchema));
+        assert_eq!(hl.row_tags.get(1), Some(&HighlighterRowTag::Header));
+        assert_eq!(hl.table.cell(0, 0), Some("!"));
+        assert_eq!(hl.table.cell(1, 0), Some("(0)"));
+        assert_eq!(hl.table.cell(0, 1), Some("@@"));
+        assert_eq!(hl.table.cell(1, 1), Some("1"));
         assert!(hl.row_tags.contains(&HighlighterRowTag::Deleted));
         assert!(hl.row_tags.contains(&HighlighterRowTag::Inserted));
-        assert!(hl
-            .row_tags
-            .contains(&HighlighterRowTag::Modified("->".to_string())));
 
+        // One-sided empty -> populated also synthesizes `!` + `@@` instead of `@:@`
+        let empty = DenseTable::empty();
+        let added_diff = compare_tables(&empty, &right, &CompareOptions::default()).structured;
+        let hl_added = build_highlighter(&added_diff, &CompareOptions::default());
+        assert_eq!(
+            hl_added.row_tags.first(),
+            Some(&HighlighterRowTag::ColumnSchema)
+        );
+        assert_eq!(hl_added.row_tags.get(1), Some(&HighlighterRowTag::Header));
+        assert_eq!(hl_added.table.cell(0, 1), Some("@@"));
+
+        // Explicit `always_include_index_row: true` emits authentic 2-column Coopy `--index` coordinates
         let headed_left = make_table(&[&["id", "val"], &["1", "10"]]);
         let headed_right = make_table(&[&["id", "val"], &["1", "10"]]);
         let headed_diff =
@@ -654,6 +1051,12 @@ mod tests {
             hl_with_idx.row_tags.get(1),
             Some(&HighlighterRowTag::Header)
         );
+        assert_eq!(hl_with_idx.table.cell(0, 0), Some("@:@"));
+        assert_eq!(hl_with_idx.table.cell(1, 0), Some(""));
+        assert_eq!(hl_with_idx.table.cell(2, 0), Some("A:A"));
+        assert_eq!(hl_with_idx.table.cell(3, 0), Some("B:B"));
+        assert_eq!(hl_with_idx.table.cell(0, 1), Some(""));
+        assert_eq!(hl_with_idx.table.cell(1, 1), Some("@@"));
     }
 
     #[test]

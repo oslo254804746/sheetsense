@@ -1024,3 +1024,38 @@ fn n14_large_n_epsilon_matching_eliminates_cliff_above_500() {
     assert_eq!(out_comp.structured.summary.inserted_rows, 0);
     assert_eq!(out_comp.structured.summary.deleted_rows, 0);
 }
+
+#[test]
+fn r3_05_validate_options_rejects_infinity_and_blank_pk_on_empty_tables() {
+    let empty = DenseTable::empty();
+    let non_empty = make_table(&[&["id", "val"], &["1", "100"], &["2", "200"]]);
+
+    for bad_eps in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1e-9] {
+        assert!(!numbers_within_epsilon("1", "2", bad_eps));
+        assert!(matches!(
+            validate_options_for_tables(
+                &non_empty,
+                &non_empty,
+                &CompareOptions {
+                    ignore_epsilon: Some(bad_eps),
+                    ..CompareOptions::default()
+                }
+            ),
+            Err(ConfigError::InvalidEpsilon(_))
+        ));
+    }
+
+    for bad_pk in ["", "   "] {
+        assert!(matches!(
+            validate_options_for_tables(
+                &empty,
+                &empty,
+                &CompareOptions {
+                    primary_keys: vec![bad_pk.to_string()],
+                    ..CompareOptions::default()
+                }
+            ),
+            Err(ConfigError::PrimaryKeyNotFound { .. })
+        ));
+    }
+}

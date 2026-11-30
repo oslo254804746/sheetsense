@@ -31,7 +31,8 @@ impl Default for HtmlOptions {
     }
 }
 
-/// Strictly escapes HTML special characters to prevent XSS injection.
+/// Strictly escapes HTML special characters to prevent XSS injection, neutralizes Unicode Bidi
+/// directional overrides (`[U+XXXX]`), and strips non-whitespace C0/C1 control characters.
 ///
 /// Maps `&` -> `&amp;`, `<` -> `&lt;`, `>` -> `&gt;`, `"` -> `&quot;`, and `'` -> `&#39;`.
 pub fn escape_html(raw: &str) -> String {
@@ -43,6 +44,10 @@ pub fn escape_html(raw: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&#39;"),
+            c if crate::ansi::is_bidi_control(c) => {
+                escaped.push_str(&format!("[U+{:04X}]", c as u32));
+            }
+            c if c.is_control() && !matches!(c, '\n' | '\r' | '\t') => {}
             _ => escaped.push(ch),
         }
     }
@@ -121,7 +126,8 @@ pub fn render_html_page_with_options(
     options: &CompareOptions,
     html_opts: &HtmlOptions,
 ) -> String {
-    let escaped_title = escape_html(&html_opts.title);
+    let safe_title = crate::ansi::sanitize_inline_text(&html_opts.title);
+    let escaped_title = escape_html(&safe_title);
     let fragment = render_html_fragment_with_options(diff, options, html_opts);
 
     let mut page = String::with_capacity(fragment.len().saturating_add(2048));

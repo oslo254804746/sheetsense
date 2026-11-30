@@ -47,6 +47,10 @@ pub fn escape_markdown_cell(raw: &str) -> String {
                 out.push_str("<br>");
             }
             '\n' => out.push_str("<br>"),
+            c if crate::ansi::is_bidi_control(c) => {
+                out.push_str(&format!("[U+{:04X}]", c as u32));
+            }
+            c if c.is_control() && c != '\t' => {}
             _ => out.push(ch),
         }
     }

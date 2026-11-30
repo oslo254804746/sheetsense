@@ -177,3 +177,138 @@ fn html_markdown_decode_65536_and_primary_key_validation_probe() {
     assert!(left_coords.windows(2).all(|w| w[0] < w[1]));
     assert!(right_coords.windows(2).all(|w| w[0] < w[1]));
 }
+
+#[test]
+fn r3_01_02_03_ole2_guards_headerless_daff_projection_and_bidi_sanitization() {
+    use sheetsense::{read_excel_bytes, read_excel_bytes_with_options, ExcelReadOptions, IoError};
+
+    // 1. R3-01 Path A: 1,536-byte OLE2 `.xls` with zero-length EOF sector self-cycle (`fats[2] = 2`)
+    let mut eof_hang = vec![0u8; 3 * 512];
+    eof_hang[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    eof_hang[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+    eof_hang[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+    eof_hang[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    eof_hang[30..32].copy_from_slice(&0x0009u16.to_le_bytes());
+    eof_hang[32..34].copy_from_slice(&0x0006u16.to_le_bytes());
+    eof_hang[44..48].copy_from_slice(&1u32.to_le_bytes());
+    eof_hang[48..52].copy_from_slice(&2u32.to_le_bytes());
+    eof_hang[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    eof_hang[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    eof_hang[76..80].copy_from_slice(&0u32.to_le_bytes());
+    for off in (80..512).step_by(4) {
+        eof_hang[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    for i in 0..128usize {
+        let val: u32 = match i {
+            0 => 0xFFFF_FFFD,
+            2 => 2,
+            _ => 0xFFFF_FFFF,
+        };
+        eof_hang[512 + i * 4..512 + i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    assert!(matches!(
+        read_excel_bytes(&eof_hang),
+        Err(IoError::InvalidExcel(_))
+    ));
+
+    // 2. R3-01 Path B: OLE2 `.xls` with `wb_dir.len = 4096` and `dirs[0]` Root Ministream 2GiB cycle
+    let mut mini_bomb = vec![0u8; 12 * 512];
+    mini_bomb[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    mini_bomb[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+    mini_bomb[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+    mini_bomb[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    mini_bomb[30..32].copy_from_slice(&0x0009u16.to_le_bytes());
+    mini_bomb[32..34].copy_from_slice(&0x0006u16.to_le_bytes());
+    mini_bomb[44..48].copy_from_slice(&1u32.to_le_bytes());
+    mini_bomb[48..52].copy_from_slice(&1u32.to_le_bytes());
+    mini_bomb[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    mini_bomb[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    mini_bomb[64..68].copy_from_slice(&1u32.to_le_bytes());
+    mini_bomb[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    mini_bomb[76..80].copy_from_slice(&0u32.to_le_bytes());
+    for off in (80..512).step_by(4) {
+        mini_bomb[off..off + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    for i in 0..128usize {
+        let val: u32 = match i {
+            0 => 0xFFFF_FFFD,
+            1 | 10 => 0xFFFF_FFFE,
+            2 => 2,
+            3..=9 => (i + 1) as u32,
+            _ => 0xFFFF_FFFF,
+        };
+        mini_bomb[512 + i * 4..512 + i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let dir_base = 2 * 512;
+    for (i, u) in "Root Entry\0".encode_utf16().enumerate() {
+        mini_bomb[dir_base + i * 2..dir_base + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    mini_bomb[dir_base + 64..dir_base + 66].copy_from_slice(&22u16.to_le_bytes());
+    mini_bomb[dir_base + 66] = 5;
+    mini_bomb[dir_base + 116..dir_base + 120].copy_from_slice(&2u32.to_le_bytes());
+    mini_bomb[dir_base + 120..dir_base + 124].copy_from_slice(&2_000_000_000u32.to_le_bytes());
+    let e1 = dir_base + 128;
+    for (i, u) in "Workbook\0".encode_utf16().enumerate() {
+        mini_bomb[e1 + i * 2..e1 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    mini_bomb[e1 + 64..e1 + 66].copy_from_slice(&18u16.to_le_bytes());
+    mini_bomb[e1 + 66] = 2;
+    mini_bomb[e1 + 116..e1 + 120].copy_from_slice(&3u32.to_le_bytes());
+    mini_bomb[e1 + 120..e1 + 124].copy_from_slice(&4096u32.to_le_bytes());
+
+    assert!(matches!(
+        read_excel_bytes_with_options(
+            &mini_bomb,
+            &ExcelReadOptions {
+                max_bytes: 1024,
+                ..ExcelReadOptions::default()
+            }
+        ),
+        Err(IoError::ResourceLimitExceeded { .. })
+    ));
+
+    // 3. R3-02: Headerless numeric matrix & one-sided empty CSV emit `!` + `@@` (never bogus single-col `@:@`)
+    let num_diff = SheetSense::builder()
+        .diff_csv_bytes(b"10,20,30\n40,50,60\n", b"10,20,35\n40,55,60\n")
+        .expect("numeric matrix diff")
+        .render_highlighter_csv()
+        .expect("render csv");
+    assert!(!num_diff.starts_with("@:@"));
+    assert!(num_diff.contains("@@,10,20,35"));
+
+    let added_csv = SheetSense::builder()
+        .diff_csv_bytes(b"", b"id,v\n1,a\n2,b\n")
+        .expect("empty -> populated diff")
+        .render_highlighter_csv()
+        .expect("render csv");
+    assert_eq!(
+        added_csv.replace("\r\n", "\n"),
+        "!,+++,+++\n@@,id,v\n+++,1,a\n+++,2,b\n"
+    );
+
+    // 4. R3-03: Standalone HTML `<title>`, HTML cells, and Markdown cells neutralize Bidi RLO & C0/C1
+    let bidi_old = DenseTable::new(vec![
+        vec!["id".into(), "user".into()],
+        vec!["1".into(), "alice".into()],
+    ]);
+    let bidi_new = DenseTable::new(vec![
+        vec!["id".into(), "user".into()],
+        vec!["1".into(), "mallory\u{202E}ecila\x1b]52;c;X\x07".into()],
+    ]);
+    let bidi_rep = SheetSense::builder().diff_tables(&bidi_old, &bidi_new);
+    let bidi_html = bidi_rep.render_html_page_with_options(&HtmlOptions {
+        title: "Title\x1b[31m\u{009b}32m\u{202E}exe".into(),
+        inline_diff: true,
+        visualize_whitespace: true,
+    });
+    assert!(!bidi_html.contains('\x1b'));
+    assert!(!bidi_html.contains('\x07'));
+    assert!(!bidi_html.contains('\u{009b}'));
+    assert!(!bidi_html.contains('\u{202E}'));
+    assert!(bidi_html.contains("[U+202E]"));
+
+    let bidi_md = bidi_rep.render_markdown();
+    assert!(!bidi_md.contains('\x1b'));
+    assert!(!bidi_md.contains('\u{202E}'));
+    assert!(bidi_md.contains("[U+202E]"));
+}

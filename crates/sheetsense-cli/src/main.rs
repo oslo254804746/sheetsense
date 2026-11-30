@@ -961,7 +961,9 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
     let target = cli.resolve_target()?;
 
     if let InvocationTarget::GitUnmerged { path } = &target {
-        let msg = format!("* Unmerged path {}", path.display());
+        let raw_path = path.to_string_lossy();
+        let safe_path = sheetsense::sanitize_inline_text(&raw_path);
+        let msg = format!("* Unmerged path {safe_path}");
         write_output(&msg, cli.output.as_deref())?;
         if cli.exit_code {
             return Ok(ExitCode::from(1));
@@ -1030,9 +1032,15 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
         }
         if cli.output_format == OutputFormat::Ansi && (report.has_changes() || rename_to.is_some())
         {
+            let raw_logical = logical_path.to_string_lossy();
+            let safe_logical = sheetsense::sanitize_inline_text(&raw_logical);
             let title = match rename_to {
-                Some(dst) => format!("{} -> {}", logical_path.display(), dst.display()),
-                None => format!("{}", logical_path.display()),
+                Some(dst) => {
+                    let raw_dst = dst.to_string_lossy();
+                    let safe_dst = sheetsense::sanitize_inline_text(&raw_dst);
+                    format!("{safe_logical} -> {safe_dst}")
+                }
+                None => safe_logical.into_owned(),
             };
             let mut header = if use_color {
                 format!("\x1b[1mdiff --sheetsense {title}\x1b[0m")
@@ -1040,8 +1048,11 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
                 format!("diff --sheetsense {title}")
             };
             if let Some(xfrm) = xfrm_msg {
-                header.push('\n');
-                header.push_str(xfrm.trim_end());
+                for line in xfrm.trim_end_matches(['\r', '\n']).split('\n') {
+                    let clean_line = sheetsense::sanitize_inline_text(line.trim_end_matches('\r'));
+                    header.push('\n');
+                    header.push_str(&clean_line);
+                }
             }
             rendered = if rendered.is_empty() || !report.has_changes() {
                 header

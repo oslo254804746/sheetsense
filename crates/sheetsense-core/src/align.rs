@@ -67,17 +67,17 @@ impl std::error::Error for ConfigError {}
 /// Strictly validates caller-supplied [`CompareOptions`] against `left` and `right` tables.
 ///
 /// Verifies:
-/// 1. `options.ignore_epsilon` (when `Some`) is non-negative and not `NaN`.
-/// 2. Every requested `options.primary_keys` column is not in `options.ignored_columns`, resolves
-///    under an active header row, and uniquely identifies a single column (and single paired column
-///    when both tables are non-empty).
+/// 1. `options.ignore_epsilon` (when `Some`) is finite and non-negative.
+/// 2. Every requested `options.primary_keys` column is non-blank, not in `options.ignored_columns`,
+///    resolves under an active header row, and uniquely identifies a single column (and single paired
+///    column when both tables are non-empty).
 pub fn validate_options_for_tables(
     left: &dyn TableView,
     right: &dyn TableView,
     options: &CompareOptions,
 ) -> Result<(), ConfigError> {
     if let Some(eps) = options.ignore_epsilon {
-        if eps.is_nan() || eps < 0.0 {
+        if !eps.is_finite() || eps < 0.0 {
             return Err(ConfigError::InvalidEpsilon(format!("{eps}")));
         }
     }
@@ -93,6 +93,9 @@ pub fn validate_options_for_tables(
         .collect();
 
     for pk in &options.primary_keys {
+        if pk.trim().is_empty() {
+            return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+        }
         let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
         if ignored_set.contains(pk_norm.as_ref()) {
             return Err(ConfigError::PrimaryKeyIgnored { key: pk.clone() });

@@ -169,7 +169,7 @@ impl CellContent {
 }
 
 #[inline]
-fn is_bidi_control(ch: char) -> bool {
+pub(crate) fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'

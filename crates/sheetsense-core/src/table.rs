@@ -2000,17 +2000,13 @@ fn abs_diff_le_eps(a: NonZeroDecimal<'_>, b: NonZeroDecimal<'_>, eps: &OwnedDeci
 /// decimal and scientific notation strings (`[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?`) without
 /// lossy `f64` rounding.
 pub fn numbers_within_epsilon(a: &str, b: &str, eps: f64) -> bool {
-    if eps.is_nan() || eps < 0.0 {
+    if !eps.is_finite() || eps < 0.0 {
         return false;
     }
 
     let (Some(da), Some(db)) = (parse_decimal(a), parse_decimal(b)) else {
         return false;
     };
-
-    if !eps.is_finite() {
-        return true;
-    }
 
     match (da, db) {
         (ParsedDecimal::Zero, ParsedDecimal::Zero) => true,

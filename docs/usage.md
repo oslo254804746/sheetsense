@@ -112,7 +112,7 @@ sheetsense --git [OPTIONS] [--] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE
 
 | 标记符号 | 位置 | 含义说明 |
 | :--- | :--- | :--- |
-| `@:@` | 首行首列 | 无表头纯数据表差异的顶部索引引导行（或显式开启 `always_include_index_row` 时输出） |
+| `@:@` | 首行首列 | 双管理列坐标索引头（显式开启 `HighlighterOptions { always_include_index_row: true, .. }` 时输出，兼容 Coopy `--index` 行列坐标） |
 | `!` | 表头上方首列 | 列结构变更行；对应列槽位标记 `+++`（新增列）、`---`（删除列）、`(old_name)`（重命名列）、`:`（移动列）、`:(old_name)`（移动且重命名列） |
 | `@@` | 主表头行首列 | 主列名表头行（Primary Key Header Row） |
 | `""`（空） | 副表头/数据行首列 | 未修改的上下文行或未修改的冻结副表头元数据行（如 Luban `##type`、`##desc`） |

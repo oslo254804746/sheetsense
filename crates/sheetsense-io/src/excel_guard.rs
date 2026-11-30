@@ -671,6 +671,212 @@ fn precheck_xlsx_shared_strings<RS: Read + Seek>(
     Ok(())
 }
 
+fn verify_zip_entry_decompressed_size<RS: Read + Seek>(
+    zip: &mut ZipArchive<RS>,
+    idx: usize,
+    context: &str,
+    cap: u64,
+) -> Result<(), IoError> {
+    check_zip_entry_declared_size(zip, idx, context, cap)?;
+    let Ok(file) = zip.by_index(idx) else {
+        return Ok(());
+    };
+    let mut bounded = BoundedReader::new(file, cap);
+    let mut scratch = [0u8; 8192];
+    loop {
+        match bounded.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                if bounded.is_exceeded() {
+                    return Err(IoError::ResourceLimitExceeded {
+                        context: context.to_string(),
+                        detail: format!("decompressed {context} exceeds limit ({cap} bytes)"),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_xlsb_u8<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_xlsb_record_type<R: Read>(r: &mut R) -> io::Result<Option<u16>> {
+    let mut first = [0u8; 1];
+    match r.read(&mut first) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    let b = first[0];
+    if (b & 0x80) != 0 {
+        let b2 = read_xlsb_u8(r)?;
+        Ok(Some((b & 0x7F) as u16 + (((b2 & 0x7F) as u16) << 7)))
+    } else {
+        Ok(Some(b as u16))
+    }
+}
+
+fn read_xlsb_record_len<R: Read>(r: &mut R) -> io::Result<usize> {
+    let mut b = read_xlsb_u8(r)?;
+    let mut len = (b & 0x7F) as usize;
+    for i in 1..4 {
+        if (b & 0x80) == 0 {
+            break;
+        }
+        b = read_xlsb_u8(r)?;
+        len += ((b & 0x7F) as usize) << (7 * i);
+    }
+    Ok(len)
+}
+
+fn precheck_xlsb_shared_strings_bin<RS: Read + Seek>(
+    zip: &mut ZipArchive<RS>,
+    idx: usize,
+    options: &ExcelReadOptions,
+    sst_cap: u64,
+) -> Result<(), IoError> {
+    const CTX: &str = "xl/sharedStrings.bin";
+    check_zip_entry_declared_size(zip, idx, CTX, sst_cap)?;
+    let Ok(file) = zip.by_index(idx) else {
+        return Ok(());
+    };
+
+    let mut reader = BufReader::new(BoundedReader::new(file, sst_cap));
+    let record_cap = options.max_bytes.max(1024 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut si_count = 0usize;
+    let mut sst_text_bytes = 0usize;
+
+    loop {
+        let typ = match read_xlsb_record_type(&mut reader) {
+            Ok(Some(t)) => t,
+            Ok(None) => break,
+            Err(_) => {
+                if reader.get_ref().is_exceeded() {
+                    return Err(IoError::ResourceLimitExceeded {
+                        context: CTX.to_string(),
+                        detail: format!("decompressed {CTX} exceeds limit ({sst_cap} bytes)"),
+                    });
+                }
+                break;
+            }
+        };
+        let len = match read_xlsb_record_len(&mut reader) {
+            Ok(l) => l,
+            Err(_) => {
+                if reader.get_ref().is_exceeded() {
+                    return Err(IoError::ResourceLimitExceeded {
+                        context: CTX.to_string(),
+                        detail: format!("decompressed {CTX} exceeds limit ({sst_cap} bytes)"),
+                    });
+                }
+                break;
+            }
+        };
+        if len > record_cap {
+            return Err(IoError::ResourceLimitExceeded {
+                context: CTX.to_string(),
+                detail: format!(
+                    "XLSB shared string record length ({len} bytes) exceeds limit ({record_cap} bytes)"
+                ),
+            });
+        }
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        if reader.read_exact(&mut buf[..len]).is_err() {
+            if reader.get_ref().is_exceeded() {
+                return Err(IoError::ResourceLimitExceeded {
+                    context: CTX.to_string(),
+                    detail: format!("decompressed {CTX} exceeds limit ({sst_cap} bytes)"),
+                });
+            }
+            break;
+        }
+
+        match typ {
+            // BrtBeginSst (0x009F)
+            0x009F if len >= 8 => {
+                if let Some(unique_cnt) = le_u32(&buf[..len], 4) {
+                    let unique = unique_cnt as usize;
+                    if unique > options.max_workbook_cells {
+                        return Err(IoError::ResourceLimitExceeded {
+                            context: CTX.to_string(),
+                            detail: format!(
+                                "XLSB shared string uniqueCount ({unique}) exceeds max_workbook_cells ({})",
+                                options.max_workbook_cells
+                            ),
+                        });
+                    }
+                    let vec_bytes = unique.saturating_mul(size_of::<String>());
+                    if vec_bytes > options.max_bytes {
+                        return Err(IoError::ResourceLimitExceeded {
+                            context: CTX.to_string(),
+                            detail: format!(
+                                "XLSB shared string table metadata ({vec_bytes} bytes) exceeds max_bytes ({} bytes)",
+                                options.max_bytes
+                            ),
+                        });
+                    }
+                }
+            }
+            // BrtSSTItem (0x0013)
+            0x0013 => {
+                si_count =
+                    si_count
+                        .checked_add(1)
+                        .ok_or_else(|| IoError::ResourceLimitExceeded {
+                            context: CTX.to_string(),
+                            detail: "XLSB shared string count overflowed usize".to_string(),
+                        })?;
+                if si_count > options.max_workbook_cells {
+                    return Err(IoError::ResourceLimitExceeded {
+                        context: CTX.to_string(),
+                        detail: format!(
+                            "XLSB shared string count ({si_count}) exceeds max_workbook_cells ({})",
+                            options.max_workbook_cells
+                        ),
+                    });
+                }
+                let utf8_add = if len >= 5 {
+                    let cch = le_u32(&buf[..len], 1).unwrap_or(0) as usize;
+                    let byte_end = 5usize.saturating_add(cch.saturating_mul(2)).min(len);
+                    encoding_rs::UTF_16LE.decode(&buf[5..byte_end]).0.len()
+                } else {
+                    0
+                };
+                sst_text_bytes = sst_text_bytes.saturating_add(utf8_add);
+                let vec_bytes = si_count
+                    .saturating_mul(size_of::<String>())
+                    .saturating_add(sst_text_bytes);
+                let arena_est = dense_arena_bytes(si_count, sst_text_bytes);
+                if vec_bytes > options.max_bytes || arena_est.is_none_or(|b| b > options.max_bytes)
+                {
+                    return Err(IoError::ResourceLimitExceeded {
+                        context: CTX.to_string(),
+                        detail: format!(
+                            "XLSB shared string table ({si_count} entries, {sst_text_bytes} UTF-8 bytes) exceeds max_bytes ({} bytes)",
+                            options.max_bytes
+                        ),
+                    });
+                }
+            }
+            // BrtEndSst (0x00A0)
+            0x00A0 => break,
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn precheck_xlsb_zip<RS: Read + Seek>(
     zip: &mut ZipArchive<RS>,
     path_indices: &FxHashMap<String, Vec<usize>>,
@@ -681,7 +887,7 @@ fn precheck_xlsb_zip<RS: Read + Seek>(
 
     if let Some(indices) = path_indices.get("xl/sharedstrings.bin") {
         for &idx in indices {
-            check_zip_entry_declared_size(zip, idx, "xl/sharedStrings.bin", sst_cap)?;
+            precheck_xlsb_shared_strings_bin(zip, idx, options, sst_cap)?;
         }
     }
     for part in [
@@ -691,7 +897,7 @@ fn precheck_xlsb_zip<RS: Read + Seek>(
     ] {
         if let Some(indices) = path_indices.get(part) {
             for &idx in indices {
-                check_zip_entry_declared_size(zip, idx, part, meta_cap)?;
+                verify_zip_entry_decompressed_size(zip, idx, part, meta_cap)?;
             }
         }
     }
@@ -1374,7 +1580,9 @@ fn read_cfb_sector<RS: Read + Seek>(
         .and_then(|n| n.checked_mul(sector_size as u64))
         .ok_or_else(|| IoError::InvalidExcel("OLE2 sector offset overflow".to_string()))?;
     if offset >= file_len {
-        return Ok(0);
+        return Err(IoError::InvalidExcel(format!(
+            "OLE2 sector {sector_id} offset ({offset}) is at or beyond EOF ({file_len})"
+        )));
     }
     reader.seek(SeekFrom::Start(offset))?;
     let mut filled = 0usize;
@@ -1403,7 +1611,12 @@ fn read_cfb_chain<RS: Read + Seek>(
     let mut sector_buf = vec![0u8; sector_size];
     let target_len = max_len.min(hard_cap);
 
-    while sector_id != CFB_ENDOFCHAIN && sector_id < CFB_RESERVED_SECTORS {
+    while sector_id != CFB_ENDOFCHAIN {
+        if sector_id >= CFB_RESERVED_SECTORS {
+            return Err(IoError::InvalidExcel(format!(
+                "invalid reserved OLE2 sector {sector_id:#x} in chain"
+            )));
+        }
         if !visited.insert(sector_id) {
             return Err(IoError::InvalidExcel(format!(
                 "corrupted OLE2 FAT cycle at sector {sector_id}"
@@ -1411,7 +1624,9 @@ fn read_cfb_chain<RS: Read + Seek>(
         }
         let n = read_cfb_sector(reader, sector_id, sector_size, file_len, &mut sector_buf)?;
         if n == 0 {
-            break;
+            return Err(IoError::InvalidExcel(format!(
+                "empty OLE2 sector {sector_id} in chain"
+            )));
         }
         if max_len == usize::MAX {
             if out.len().saturating_add(n) > hard_cap {
@@ -1430,8 +1645,16 @@ fn read_cfb_chain<RS: Read + Seek>(
             }
         }
         let Some(&next_id) = fats.get(sector_id as usize) else {
-            break;
+            return Err(IoError::InvalidExcel(format!(
+                "OLE2 FAT index {sector_id} out of bounds (FAT len {})",
+                fats.len()
+            )));
         };
+        if next_id != CFB_ENDOFCHAIN && n < sector_size {
+            return Err(IoError::InvalidExcel(format!(
+                "truncated OLE2 sector {sector_id} ({n} < {sector_size} bytes) before chain end"
+            )));
+        }
         sector_id = next_id;
     }
     Ok(out)
@@ -1445,7 +1668,12 @@ fn read_cfb_mini_chain(
 ) -> Result<Vec<u8>, IoError> {
     let mut out = Vec::with_capacity(len.min(64 * 1024));
     let mut visited: FxHashSet<u32> = FxHashSet::default();
-    while sector_id != CFB_ENDOFCHAIN && sector_id < CFB_RESERVED_SECTORS && out.len() < len {
+    while sector_id != CFB_ENDOFCHAIN && out.len() < len {
+        if sector_id >= CFB_RESERVED_SECTORS {
+            return Err(IoError::InvalidExcel(format!(
+                "invalid reserved OLE2 mini-sector {sector_id:#x} in chain"
+            )));
+        }
         if !visited.insert(sector_id) {
             return Err(IoError::InvalidExcel(format!(
                 "corrupted OLE2 mini-FAT cycle at mini-sector {sector_id}"
@@ -1453,15 +1681,30 @@ fn read_cfb_mini_chain(
         }
         let start = (sector_id as usize).saturating_mul(64);
         if start >= ministream.len() {
-            break;
+            return Err(IoError::InvalidExcel(format!(
+                "OLE2 mini-sector {sector_id} beyond ministream end ({})",
+                ministream.len()
+            )));
         }
         let end = start.saturating_add(64).min(ministream.len());
+        let n = end - start;
         let rem = len.saturating_sub(out.len());
-        let take = (end - start).min(rem);
+        let take = n.min(rem);
         out.extend_from_slice(&ministream[start..start + take]);
-        let Some(&next_id) = mini_fats.get(sector_id as usize) else {
+        if out.len() >= len {
             break;
+        }
+        let Some(&next_id) = mini_fats.get(sector_id as usize) else {
+            return Err(IoError::InvalidExcel(format!(
+                "OLE2 mini-FAT index {sector_id} out of bounds (mini-FAT len {})",
+                mini_fats.len()
+            )));
         };
+        if next_id != CFB_ENDOFCHAIN && n < 64 {
+            return Err(IoError::InvalidExcel(format!(
+                "truncated OLE2 mini-sector {sector_id} before chain end"
+            )));
+        }
         sector_id = next_id;
     }
     Ok(out)
@@ -1482,9 +1725,15 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
         return Ok(None);
     }
 
+    let version = le_u16(&hdr, 26).unwrap_or(3);
     let sector_size = match le_u16(&hdr, 30) {
         Some(0x0009) => 512usize,
-        Some(0x000C) => 4096usize,
+        Some(0x000C) => {
+            if file_len < 4096 {
+                return Ok(None);
+            }
+            4096usize
+        }
         _ => return Ok(None),
     };
     if le_u16(&hdr, 32) != Some(0x0006) {
@@ -1501,9 +1750,7 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
     let mut difat_sector = le_u32(&hdr, 68).unwrap_or(CFB_ENDOFCHAIN);
 
     let max_sectors = (file_len / sector_size as u64).saturating_add(1) as usize;
-    let stream_hard_cap = (options.max_bytes.saturating_mul(2))
-        .saturating_add(16 * 1024 * 1024)
-        .max(64 * 1024 * 1024);
+    let stream_hard_cap = (options.max_bytes.saturating_mul(2)).max(1024 * 1024);
 
     // Collect DIFAT sector list (109 inline entries + DIFAT continuation chain with cycle guard).
     let mut difat: Vec<u32> = Vec::with_capacity(109);
@@ -1519,8 +1766,10 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
             ));
         }
         let n = read_cfb_sector(reader, difat_sector, sector_size, file_len, &mut sector_buf)?;
-        if n < 4 {
-            break;
+        if n < sector_size {
+            return Err(IoError::InvalidExcel(
+                "truncated OLE2 DIFAT sector".to_string(),
+            ));
         }
         for chunk in sector_buf[..n].as_chunks::<4>().0 {
             difat.push(u32::from_le_bytes(*chunk));
@@ -1530,6 +1779,14 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
         };
         difat_sector = next_sec;
     }
+    if difat_sector != CFB_ENDOFCHAIN
+        && difat_sector >= CFB_RESERVED_SECTORS
+        && difat_sector != 0xFFFF_FFFF
+    {
+        return Err(IoError::InvalidExcel(
+            "invalid reserved OLE2 DIFAT sector".to_string(),
+        ));
+    }
 
     // Build FAT table from DIFAT entries (bounded by file size).
     let max_fat_entries = max_sectors.saturating_add(sector_size / 4);
@@ -1537,18 +1794,23 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
     let mut fat_visited: FxHashSet<u32> = FxHashSet::default();
     for id in difat.into_iter().filter(|&id| id < CFB_DIFSECT) {
         if !fat_visited.insert(id) {
-            continue;
+            return Err(IoError::InvalidExcel(
+                "duplicate sector in OLE2 DIFAT".to_string(),
+            ));
         }
         let n = read_cfb_sector(reader, id, sector_size, file_len, &mut sector_buf)?;
         for chunk in sector_buf[..n].as_chunks::<4>().0 {
             fats.push(u32::from_le_bytes(*chunk));
         }
         if fats.len() > max_fat_entries.saturating_mul(2) {
-            break;
+            return Err(IoError::ResourceLimitExceeded {
+                context: "OLE2 FAT".to_string(),
+                detail: "OLE2 FAT table exceeds container sector bound".to_string(),
+            });
         }
     }
 
-    let dir_cap = (file_len as usize).min(stream_hard_cap);
+    let dir_cap = (file_len as usize).min(stream_hard_cap).max(sector_size);
     let dir_bytes = read_cfb_chain(
         reader,
         dir_start,
@@ -1581,8 +1843,95 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
         dirs.push(DirEntry { name, start, len });
     }
 
-    if dirs.is_empty() {
+    if dirs.is_empty() || (version != 3 && dirs[0].start == CFB_ENDOFCHAIN) {
         return Ok(None);
+    }
+
+    // `calamine::cfb::Cfb::new` unconditionally loads `dirs[0]` (Root Ministream) and `mini_fat`
+    // whenever `mini_fat_len > 0`, BEFORE looking up any stream (`R3-01` Path B).
+    let (ministream, mini_fats) = if mini_fat_len > 0 {
+        if dirs[0].len > stream_hard_cap {
+            return Err(IoError::ResourceLimitExceeded {
+                context: "OLE2 Root Ministream".to_string(),
+                detail: format!(
+                    "Root Ministream length ({} bytes) exceeds limit ({stream_hard_cap} bytes)",
+                    dirs[0].len
+                ),
+            });
+        }
+        let Some(minifat_bytes_len) = mini_fat_len.checked_mul(sector_size) else {
+            return Err(IoError::ResourceLimitExceeded {
+                context: "OLE2 MiniFAT".to_string(),
+                detail: "OLE2 MiniFAT byte length overflowed usize".to_string(),
+            });
+        };
+        if minifat_bytes_len > stream_hard_cap {
+            return Err(IoError::ResourceLimitExceeded {
+                context: "OLE2 MiniFAT".to_string(),
+                detail: format!(
+                    "OLE2 MiniFAT length ({minifat_bytes_len} bytes) exceeds limit ({stream_hard_cap} bytes)"
+                ),
+            });
+        }
+        let ms = read_cfb_chain(
+            reader,
+            dirs[0].start,
+            &fats,
+            sector_size,
+            file_len,
+            dirs[0].len,
+            stream_hard_cap,
+        )?;
+        let mf_raw = read_cfb_chain(
+            reader,
+            mini_fat_start,
+            &fats,
+            sector_size,
+            file_len,
+            minifat_bytes_len,
+            stream_hard_cap,
+        )?;
+        let mf: Vec<u32> = mf_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        (ms, mf)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Also pre-validate property streams read eagerly by `calamine::Xls` (`\x05SummaryInformation`
+    // and `\x05DocumentSummaryInformation`).
+    for prop_name in ["\u{5}SummaryInformation", "\u{5}DocumentSummaryInformation"] {
+        if let Some(prop_dir) = dirs
+            .iter()
+            .find(|d| d.name.as_bytes().eq_ignore_ascii_case(prop_name.as_bytes()))
+        {
+            if prop_dir.len > stream_hard_cap {
+                return Err(IoError::ResourceLimitExceeded {
+                    context: "OLE2 SummaryInformation stream".to_string(),
+                    detail: format!(
+                        "OLE2 property stream length ({} bytes) exceeds limit ({stream_hard_cap} bytes)",
+                        prop_dir.len
+                    ),
+                });
+            }
+            if prop_dir.len < 4096 {
+                let _ = read_cfb_mini_chain(&ministream, prop_dir.start, &mini_fats, prop_dir.len)?;
+            } else {
+                let _ = read_cfb_chain(
+                    reader,
+                    prop_dir.start,
+                    &fats,
+                    sector_size,
+                    file_len,
+                    prop_dir.len,
+                    stream_hard_cap,
+                )?;
+            }
+        }
     }
 
     let wb_dir = dirs
@@ -1603,35 +1952,7 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
         });
     }
 
-    let stream = if wb_dir.len < 4096 && mini_fat_len > 0 {
-        let root_len = dirs[0].len.min(stream_hard_cap);
-        let ministream = read_cfb_chain(
-            reader,
-            dirs[0].start,
-            &fats,
-            sector_size,
-            file_len,
-            root_len,
-            stream_hard_cap,
-        )?;
-        let minifat_bytes_len = mini_fat_len
-            .saturating_mul(sector_size)
-            .min(stream_hard_cap);
-        let minifat_raw = read_cfb_chain(
-            reader,
-            mini_fat_start,
-            &fats,
-            sector_size,
-            file_len,
-            minifat_bytes_len,
-            stream_hard_cap,
-        )?;
-        let mini_fats: Vec<u32> = minifat_raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+    let stream = if wb_dir.len < 4096 {
         read_cfb_mini_chain(&ministream, wb_dir.start, &mini_fats, wb_dir.len)?
     } else {
         read_cfb_chain(
@@ -1693,6 +2014,7 @@ fn decode_biff_short_string(data: &[u8], is_biff8: bool, codepage: u16) -> Optio
 struct BiffRecord<'a> {
     typ: u16,
     data: &'a [u8],
+    continues: Vec<&'a [u8]>,
 }
 
 struct BiffRecordIter<'a> {
@@ -1714,7 +2036,8 @@ impl<'a> Iterator for BiffRecordIter<'a> {
         }
         let data = &self.stream[4..end];
         self.stream = &self.stream[end..];
-        // Skip any immediately following CONTINUE (`0x003C`) records cleanly.
+        let mut continues = Vec::new();
+        // Collect any immediately following CONTINUE (`0x003C`) records.
         while self.stream.len() >= 4
             && u16::from_le_bytes([self.stream[0], self.stream[1]]) == 0x003C
         {
@@ -1725,10 +2048,179 @@ impl<'a> Iterator for BiffRecordIter<'a> {
             if self.stream.len() < cend {
                 break;
             }
+            continues.push(&self.stream[4..cend]);
             self.stream = &self.stream[cend..];
         }
-        Some(BiffRecord { typ, data })
+        Some(BiffRecord {
+            typ,
+            data,
+            continues,
+        })
     }
+}
+
+struct BiffSstCursor<'a> {
+    cur: &'a [u8],
+    conts: &'a [&'a [u8]],
+    cont_idx: usize,
+}
+
+impl<'a> BiffSstCursor<'a> {
+    fn advance_continue(&mut self) -> bool {
+        if self.cont_idx < self.conts.len() {
+            self.cur = self.conts[self.cont_idx];
+            self.cont_idx += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_bytes(&mut self, mut n: usize) -> bool {
+        while n > 0 {
+            if self.cur.is_empty() && !self.advance_continue() {
+                return false;
+            }
+            let take = n.min(self.cur.len());
+            self.cur = &self.cur[take..];
+            n -= take;
+        }
+        true
+    }
+
+    fn skip_chars(&mut self, mut cch: usize, mut high_byte: bool) -> Option<usize> {
+        let mut est_utf8 = 0usize;
+        while cch > 0 {
+            if self.cur.is_empty() {
+                if !self.advance_continue() {
+                    return None;
+                }
+                let Some(&cont_flag) = self.cur.first() else {
+                    continue;
+                };
+                high_byte = (cont_flag & 0x01) != 0;
+                self.cur = &self.cur[1..];
+            }
+            let bytes_per_char = if high_byte { 2 } else { 1 };
+            let avail_chars = self.cur.len() / bytes_per_char;
+            if avail_chars == 0 {
+                return None;
+            }
+            let take_chars = cch.min(avail_chars);
+            let byte_span = take_chars * bytes_per_char;
+            if high_byte {
+                est_utf8 = est_utf8
+                    .saturating_add(encoding_rs::UTF_16LE.decode(&self.cur[..byte_span]).0.len());
+            } else {
+                est_utf8 = est_utf8.saturating_add(take_chars);
+            }
+            self.cur = &self.cur[byte_span..];
+            cch -= take_chars;
+        }
+        Some(est_utf8)
+    }
+}
+
+fn precheck_biff_sst(
+    data: &[u8],
+    continues: &[&[u8]],
+    options: &ExcelReadOptions,
+) -> Result<(), IoError> {
+    const CTX: &str = "OLE2 BIFF8 SST";
+    if data.len() < 8 {
+        return Ok(());
+    }
+    let mut cursor = BiffSstCursor {
+        cur: &data[8..],
+        conts: continues,
+        cont_idx: 0,
+    };
+    let mut si_count = 0usize;
+    let mut sst_text_bytes = 0usize;
+
+    while !cursor.cur.is_empty() || cursor.advance_continue() {
+        si_count = si_count
+            .checked_add(1)
+            .ok_or_else(|| IoError::ResourceLimitExceeded {
+                context: CTX.to_string(),
+                detail: "BIFF8 SST string count overflowed usize".to_string(),
+            })?;
+        if si_count > options.max_workbook_cells {
+            return Err(IoError::ResourceLimitExceeded {
+                context: CTX.to_string(),
+                detail: format!(
+                    "BIFF8 SST string count ({si_count}) exceeds max_workbook_cells ({})",
+                    options.max_workbook_cells
+                ),
+            });
+        }
+
+        if cursor.cur.is_empty() {
+            // Empty CONTINUE record pushes `String::new()` in `calamine::parse_sst`.
+            let vec_bytes = si_count
+                .saturating_mul(size_of::<String>())
+                .saturating_add(sst_text_bytes);
+            if vec_bytes > options.max_bytes {
+                return Err(IoError::ResourceLimitExceeded {
+                    context: CTX.to_string(),
+                    detail: format!(
+                        "BIFF8 SST metadata ({vec_bytes} bytes) exceeds max_bytes ({} bytes)",
+                        options.max_bytes
+                    ),
+                });
+            }
+            continue;
+        }
+        if cursor.cur.len() < 3 {
+            break;
+        }
+        let cch = u16::from_le_bytes([cursor.cur[0], cursor.cur[1]]) as usize;
+        let flags = cursor.cur[2];
+        cursor.cur = &cursor.cur[3..];
+        let high_byte = (flags & 0x01) != 0;
+
+        let mut c_run = 0usize;
+        if (flags & 0x08) != 0 {
+            if cursor.cur.len() < 2 {
+                break;
+            }
+            c_run = u16::from_le_bytes([cursor.cur[0], cursor.cur[1]]) as usize;
+            cursor.cur = &cursor.cur[2..];
+        }
+        let mut cb_ext_rst = 0usize;
+        if (flags & 0x04) != 0 {
+            if cursor.cur.len() < 4 {
+                break;
+            }
+            cb_ext_rst = le_u32(cursor.cur, 0).unwrap_or(0) as usize;
+            cursor.cur = &cursor.cur[4..];
+        }
+
+        let Some(utf8_add) = cursor.skip_chars(cch, high_byte) else {
+            break;
+        };
+        sst_text_bytes = sst_text_bytes.saturating_add(utf8_add);
+
+        let vec_bytes = si_count
+            .saturating_mul(size_of::<String>())
+            .saturating_add(sst_text_bytes);
+        let arena_est = dense_arena_bytes(si_count, sst_text_bytes);
+        if vec_bytes > options.max_bytes || arena_est.is_none_or(|b| b > options.max_bytes) {
+            return Err(IoError::ResourceLimitExceeded {
+                context: CTX.to_string(),
+                detail: format!(
+                    "BIFF8 SST ({si_count} entries, {sst_text_bytes} UTF-8 bytes) exceeds max_bytes ({} bytes)",
+                    options.max_bytes
+                ),
+            });
+        }
+
+        if !cursor.skip_bytes(c_run.saturating_mul(4)) || !cursor.skip_bytes(cb_ext_rst) {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 fn precheck_ole2_xls<RS: Read + Seek>(
@@ -1765,6 +2257,10 @@ fn precheck_ole2_xls<RS: Read + Seek>(
                         _ => true,
                     };
                 }
+            }
+            // SST (0x00FC)
+            0x00FC if is_biff8 => {
+                precheck_biff_sst(rec.data, &rec.continues, options)?;
             }
             // BoundSheet8 (0x0085)
             0x0085 if rec.data.len() >= 6 => {
