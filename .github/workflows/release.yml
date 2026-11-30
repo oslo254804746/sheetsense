@@ -214,8 +214,8 @@ jobs:
           Compress-Archive -Path "dist/$Stage" -DestinationPath "dist/$Stage.zip"
           Remove-Item -Recurse -Force "dist/$Stage"
           $Hash = (Get-FileHash "dist/$Stage.zip" -Algorithm SHA256).Hash.ToLower()
-          "$Hash  $Stage.zip" | Out-File -Encoding ascii -NoNewline "dist/$Stage.zip.sha256"
-          Add-Content -Encoding ascii -Path "dist/$Stage.zip.sha256" -Value ""
+          $ChecksumPath = Join-Path $PWD.Path "dist/$Stage.zip.sha256"
+          [System.IO.File]::WriteAllBytes($ChecksumPath, [System.Text.Encoding]::ASCII.GetBytes("$Hash  $Stage.zip`n"))
 
       - name: Upload release asset artifact
         uses: actions/upload-artifact@v4
@@ -244,12 +244,27 @@ jobs:
           merge-multiple: true
 
       - name: Generate consolidated SHA256SUMS.txt
+        id: release_prep
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
+          sed -i 's/\r$//' ./*.sha256
+          LC_ALL=C sort -k2 ./*.sha256 > SHA256SUMS.txt
           shasum -a 256 -c SHA256SUMS.txt
+
+          EXISTING_BODY="$(curl -sS \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+            | jq -r '.body // ""' 2>/dev/null || true)"
+          if [[ -n "${EXISTING_BODY}" ]]; then
+            echo "generate_notes=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "generate_notes=true" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -257,7 +272,8 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: SheetSense ${{ github.ref_name }}
           prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.release_prep.outputs.generate_notes == 'true' }}
+          fail_on_unmatched_files: true
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
