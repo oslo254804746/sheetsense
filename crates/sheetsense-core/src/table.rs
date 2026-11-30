@@ -1522,9 +1522,8 @@ impl<'a> NonZeroDecimal<'a> {
         let len_a = self.sig_len();
         let len_b = eps.sig.len();
         let min_len = len_a.min(len_b);
-        for i in 0..min_len {
+        for (i, &db) in eps.sig.iter().enumerate().take(min_len) {
             let da = self.sig_digit(i);
-            let db = eps.sig[i];
             if da != db {
                 return da.cmp(&db);
             }

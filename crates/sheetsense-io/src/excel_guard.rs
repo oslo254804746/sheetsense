@@ -1507,8 +1507,8 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
 
     // Collect DIFAT sector list (109 inline entries + DIFAT continuation chain with cycle guard).
     let mut difat: Vec<u32> = Vec::with_capacity(109);
-    for chunk in hdr[76..512].chunks_exact(4) {
-        difat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in hdr[76..512].as_chunks::<4>().0 {
+        difat.push(u32::from_le_bytes(*chunk));
     }
     let mut difat_visited: FxHashSet<u32> = FxHashSet::default();
     let mut sector_buf = vec![0u8; sector_size];
@@ -1522,8 +1522,8 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
         if n < 4 {
             break;
         }
-        for chunk in sector_buf[..n].chunks_exact(4) {
-            difat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in sector_buf[..n].as_chunks::<4>().0 {
+            difat.push(u32::from_le_bytes(*chunk));
         }
         let Some(next_sec) = difat.pop() else {
             break;
@@ -1540,8 +1540,8 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
             continue;
         }
         let n = read_cfb_sector(reader, id, sector_size, file_len, &mut sector_buf)?;
-        for chunk in sector_buf[..n].chunks_exact(4) {
-            fats.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in sector_buf[..n].as_chunks::<4>().0 {
+            fats.push(u32::from_le_bytes(*chunk));
         }
         if fats.len() > max_fat_entries.saturating_mul(2) {
             break;
@@ -1566,7 +1566,7 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
     }
 
     let mut dirs = Vec::new();
-    for chunk in dir_bytes.chunks_exact(128) {
+    for chunk in dir_bytes.as_chunks::<128>().0 {
         let mut name = encoding_rs::UTF_16LE.decode(&chunk[..64]).0.into_owned();
         if let Some(nul) = name.find('\0') {
             name.truncate(nul);
@@ -1627,8 +1627,10 @@ fn extract_ole2_workbook_stream<RS: Read + Seek>(
             stream_hard_cap,
         )?;
         let mini_fats: Vec<u32> = minifat_raw
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         read_cfb_mini_chain(&ministream, wb_dir.start, &mini_fats, wb_dir.len)?
     } else {
