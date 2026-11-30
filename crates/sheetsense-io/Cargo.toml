@@ -1,0 +1,28 @@
+[package]
+name = "sheetsense-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/sheetsense-io"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["encoding", "parser-implementations", "text-processing"]
+description = "CSV/TSV (UTF-8/BOM/UTF-16/GB18030) and multi-format Excel IO parser for SheetSense"
+
+[dependencies]
+sheetsense-core.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+calamine.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+rust_xlsxwriter.workspace = true
+
+[lints]
+workspace = true

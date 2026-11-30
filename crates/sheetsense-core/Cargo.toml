@@ -1,0 +1,27 @@
+[package]
+name = "sheetsense-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/sheetsense-core"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["algorithms", "data-structures", "text-processing"]
+description = "Zero-IO pure Rust tabular diff and alignment core engine for SheetSense"
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
+[dependencies]
+rustc-hash.workspace = true
+smallvec.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

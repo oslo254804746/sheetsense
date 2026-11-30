@@ -1,0 +1,33 @@
+[package]
+name = "sheetsense"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/sheetsense"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["algorithms", "parser-implementations", "text-processing"]
+description = "Intelligent CSV/TSV/Excel structural diff SDK for Rust"
+
+[features]
+default = ["serde", "rayon"]
+serde = ["sheetsense-core/serde", "dep:serde", "dep:serde_json"]
+rayon = ["dep:rayon"]
+
+[dependencies]
+sheetsense-core.workspace = true
+sheetsense-io.workspace = true
+sheetsense-render.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+rust_xlsxwriter.workspace = true
+unicode-width.workspace = true
+
+[lints]
+workspace = true

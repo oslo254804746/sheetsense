@@ -1,0 +1,28 @@
+[package]
+name = "sheetsense-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/sheetsense-cli"
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing"]
+description = "Command-line tabular diff tool and Git diff driver powered by SheetSense"
+
+[[bin]]
+name = "sheetsense"
+path = "src/main.rs"
+
+[dependencies]
+sheetsense.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rust_xlsxwriter.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
