@@ -480,12 +480,30 @@ fn render_cell_html(cell: &CellDiff, html_opts: &HtmlOptions) -> (&'static str, 
     }
 }
 
+#[inline]
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn is_whitespace_only_diff(old: &str, new: &str) -> bool {
     old != new
         && old
             .chars()
-            .filter(|c| !c.is_whitespace())
-            .eq(new.chars().filter(|c| !c.is_whitespace()))
+            .filter(|c| !c.is_whitespace() && !is_invisible_format_char(*c))
+            .eq(new
+                .chars()
+                .filter(|c| !c.is_whitespace() && !is_invisible_format_char(*c)))
 }
 
 fn visualize_whitespace_chars(raw: &str) -> String {
@@ -498,7 +516,7 @@ fn visualize_whitespace_chars(raw: &str) -> String {
             '\n' => out.push_str("\u{21b5}\n"),
             '\u{00a0}' => out.push('\u{237d}'),
             '\u{3000}' => out.push('\u{2b1a}'),
-            c if c.is_whitespace() => {
+            c if c.is_whitespace() || is_invisible_format_char(c) => {
                 out.push_str(&format!("[U+{:04X}]", c as u32));
             }
             _ => out.push(ch),
@@ -693,5 +711,71 @@ mod tests {
             fragment,
             "<table class=\"sheetsense-diff\">\n<thead>\n</thead>\n<tbody>\n</tbody>\n</table>"
         );
+    }
+
+    #[test]
+    fn test_n16a_zero_width_and_bidi_format_chars_symbolized_in_html_diffs() {
+        let left = make_table(&[
+            &["id", "v"],
+            &["zwsp", "ab"],
+            &["zwnj", "ab"],
+            &["zwj", "ab"],
+            &["wj", "ab"],
+            &["bom", "id1"],
+            &["shy", "ab"],
+            &["rlo", "abc"],
+            &["lri", "abc"],
+            &["alm", "abc"],
+            &["lrm", "abc"],
+            &["rlm", "abc"],
+            &["emoji", "👩‍💻"],
+        ]);
+        let right = make_table(&[
+            &["id", "v"],
+            &["zwsp", "a\u{200B}b"],
+            &["zwnj", "a\u{200C}b"],
+            &["zwj", "a\u{200D}b"],
+            &["wj", "a\u{2060}b"],
+            &["bom", "\u{FEFF}id1"],
+            &["shy", "a\u{00AD}b"],
+            &["rlo", "a\u{202E}bc"],
+            &["lri", "a\u{2066}bc"],
+            &["alm", "a\u{061C}bc"],
+            &["lrm", "a\u{200E}bc"],
+            &["rlm", "a\u{200F}bc"],
+            &["emoji", "🧑‍🔬"],
+        ]);
+        let opts = CompareOptions::default();
+        let diff = compare_tables(&left, &right, &opts).structured;
+
+        for inline in [true, false] {
+            let html = render_html_fragment_with_options(
+                &diff,
+                &opts,
+                &HtmlOptions {
+                    inline_diff: inline,
+                    visualize_whitespace: true,
+                    ..HtmlOptions::default()
+                },
+            );
+            for expected in [
+                "[U+200B]", "[U+200C]", "[U+200D]", "[U+2060]", "[U+FEFF]", "[U+00AD]", "[U+202E]",
+                "[U+2066]", "[U+061C]", "[U+200E]", "[U+200F]",
+            ] {
+                assert!(
+                    html.contains(expected),
+                    "expected visible codepoint {expected} in HTML (inline={inline}):\n{html}"
+                );
+            }
+            // Genuine visible emoji change must NOT be tagged as whitespace-only or mangled into `[U+200D]`.
+            let emoji_row = html
+                .lines()
+                .find(|l| l.contains(">emoji<"))
+                .expect("emoji row present");
+            assert!(
+                !emoji_row.contains("[U+200D]") && !emoji_row.contains("ss-ws-diff"),
+                "genuine emoji diff should remain intact (inline={inline}):\n{emoji_row}"
+            );
+        }
     }
 }

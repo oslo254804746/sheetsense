@@ -5,6 +5,7 @@ use sheetsense_core::{DenseTable, TableView, DEFAULT_MAX_TABLE_BYTES, DEFAULT_MA
 
 use crate::encoding::{decode_bytes_with_encoding, TextEncoding};
 use crate::error::IoError;
+use crate::excel_guard::dense_arena_bytes;
 
 const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
 const MAX_SNIFF_LINES: usize = 10;
@@ -26,7 +27,8 @@ pub struct CsvReadOptions {
     pub strict_encoding: bool,
     /// Upper bound on rectangular cell count (`height * max_width`) enforced while streaming records.
     pub max_cells: usize,
-    /// Upper bound on total `DenseTable` arena bytes (`utf8_bytes + 8 * cells`) enforced while streaming.
+    /// Upper bound on total `DenseTable` arena bytes
+    /// (`utf8_bytes + (cells + 1) * size_of::<usize>() + cells * size_of::<u32>()`) enforced while streaming.
     pub max_bytes: usize,
 }
 
@@ -62,6 +64,7 @@ struct DelimiterSample {
     max_count: usize,
     total_count: usize,
     clean_quotes: bool,
+    line_ranges: [(usize, usize); MAX_SNIFF_LINES],
 }
 
 /// Samples up to `MAX_SNIFF_LINES` non-empty logical CSV records using the exact same RFC 4180
@@ -69,9 +72,11 @@ struct DelimiterSample {
 /// `FieldStart` start an unquoted field rather than a quoted field).
 fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
     let mut counts = [0usize; MAX_SNIFF_LINES];
+    let mut line_ranges = [(0usize, 0usize); MAX_SNIFF_LINES];
     let mut line_count = 0usize;
     let mut delim_count = 0usize;
     let mut has_content = false;
+    let mut line_start = 0usize;
     let mut clean_quotes = true;
     let mut state = ScanState::FieldStart;
     let mut idx = 0usize;
@@ -84,14 +89,21 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
         match state {
             ScanState::FieldStart => {
                 if b == delim {
+                    if !has_content {
+                        line_start = idx;
+                    }
                     delim_count += 1;
                     has_content = true;
                     idx += 1;
                 } else if b == b'"' {
+                    if !has_content {
+                        line_start = idx;
+                    }
                     has_content = true;
                     state = ScanState::InQuotes;
                     idx += 1;
                 } else if b == b'\r' {
+                    let line_end = idx;
                     if bytes.get(idx + 1) == Some(&b'\n') {
                         idx += 2;
                     } else {
@@ -100,6 +112,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -107,10 +120,12 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     }
                     state = ScanState::FieldStart;
                 } else if b == b'\n' {
+                    let line_end = idx;
                     idx += 1;
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -118,6 +133,9 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     }
                     state = ScanState::FieldStart;
                 } else {
+                    if !has_content {
+                        line_start = idx;
+                    }
                     has_content = true;
                     state = ScanState::Unquoted;
                     idx += 1;
@@ -130,6 +148,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     state = ScanState::FieldStart;
                     idx += 1;
                 } else if b == b'\r' {
+                    let line_end = idx;
                     if bytes.get(idx + 1) == Some(&b'\n') {
                         idx += 2;
                     } else {
@@ -138,6 +157,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -145,10 +165,12 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     }
                     state = ScanState::FieldStart;
                 } else if b == b'\n' {
+                    let line_end = idx;
                     idx += 1;
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -178,6 +200,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     state = ScanState::FieldStart;
                     idx += 1;
                 } else if b == b'\r' {
+                    let line_end = idx;
                     if bytes.get(idx + 1) == Some(&b'\n') {
                         idx += 2;
                     } else {
@@ -186,6 +209,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -193,10 +217,12 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
                     }
                     state = ScanState::FieldStart;
                 } else if b == b'\n' {
+                    let line_end = idx;
                     idx += 1;
                     if has_content {
                         if let Some(slot) = counts.get_mut(line_count) {
                             *slot = delim_count;
+                            line_ranges[line_count] = (line_start, line_end);
                             line_count += 1;
                         }
                         delim_count = 0;
@@ -218,6 +244,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
         }
         if let Some(slot) = counts.get_mut(line_count) {
             *slot = delim_count;
+            line_ranges[line_count] = (line_start, idx);
             line_count += 1;
         }
     }
@@ -234,6 +261,7 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
             max_count: 0,
             total_count: 0,
             clean_quotes,
+            line_ranges,
         };
     }
 
@@ -265,7 +293,91 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
         max_count,
         total_count,
         clean_quotes,
+        line_ranges,
     }
+}
+
+fn field_is_numeric(field: &str, delim: u8) -> bool {
+    let trimmed = field.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+        return true;
+    }
+    // European semicolon CSVs commonly use `,` as the decimal separator (e.g. `12,50`).
+    if delim == b';' && trimmed.contains(',') && !trimmed.contains('.') {
+        let normalized = trimmed.replace(',', ".");
+        return normalized.parse::<f64>().is_ok_and(f64::is_finite);
+    }
+    false
+}
+
+/// Distinguishes a genuine single-cell title/comment banner preceding a `delim`-separated table
+/// (e.g. `Quarterly Report\nid;name;price\n1;Sword;100\n` or `Report\nid;name;price\n1;Sword;100\n`)
+/// from a single-column CSV whose column header is a plain identifier and whose data values happen
+/// to contain embedded semicolons (e.g. `path\na;b;c\nd;e;f\n`, Case `127g`).
+fn is_likely_single_banner_table(bytes: &[u8], sample: &DelimiterSample, delim: u8) -> bool {
+    if sample.line_count < 3 {
+        return false;
+    }
+    let (r0_start, r0_end) = sample.line_ranges[0];
+    let first_line = bytes
+        .get(r0_start..r0_end)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let first_unquoted = first_line
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(first_line)
+        .trim();
+
+    // 1. Multi-word title, comment prefix, or banner punctuation on row 0.
+    let first_is_banner = first_unquoted.chars().any(char::is_whitespace)
+        || first_unquoted.starts_with('#')
+        || first_unquoted.starts_with("//")
+        || first_unquoted.starts_with("--")
+        || first_unquoted.starts_with("==")
+        || first_unquoted.starts_with('*')
+        || first_unquoted
+            .chars()
+            .any(|c| matches!(c, ':' | '=' | '(' | ')' | '[' | ']' | '!' | '—' | '–'));
+    if first_is_banner {
+        return true;
+    }
+
+    // 2. Tail lines exhibit a clear non-numeric header row (row 1) followed by numeric data (row 2+).
+    let delim_char = char::from(delim);
+    let (r1_start, r1_end) = sample.line_ranges[1];
+    let Some(row1) = bytes
+        .get(r1_start..r1_end)
+        .and_then(|s| std::str::from_utf8(s).ok())
+    else {
+        return false;
+    };
+    let row1_fields: Vec<&str> = row1.split(delim_char).collect();
+    let row1_is_text_header = row1_fields.len() >= 2
+        && row1_fields.iter().all(|f| {
+            let t = f.trim().trim_matches('"').trim();
+            !t.is_empty() && !field_is_numeric(t, delim)
+        });
+    if !row1_is_text_header {
+        return false;
+    }
+
+    for &(rs, re) in sample.line_ranges.iter().take(sample.line_count).skip(2) {
+        if let Some(row_str) = bytes.get(rs..re).and_then(|s| std::str::from_utf8(s).ok()) {
+            if row_str
+                .split(delim_char)
+                .any(|f| field_is_numeric(f, delim))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Sniffs the field delimiter over up to the first 10 non-empty RFC 4180 logical lines.
@@ -274,10 +386,12 @@ fn sample_delimiter(bytes: &[u8], delim: u8) -> DelimiterSample {
 /// - Prefers candidates with `> 0` unquoted occurrences per line and uniform column width.
 /// - Supports jagged multi-column tables (`min_count > 0`) and partial-jagged tables where the
 ///   first record uses `delim` and at least half of sampled records contain `delim`, or where a
-///   single-cell preamble banner precedes `>= 2` uniform `>= 3`-column records.
+///   single-cell title/comment banner (or header-to-numeric-data transition) precedes `>= 2`
+///   uniform `>= 3`-column records.
 /// - Preserves single-column CSVs whose header lacks a delimiter and whose data values merely
-///   contain embedded semicolons/pipes (`title\na;b\nc;d\n` -> `b','`). Use [`CsvReadOptions::delimiter`]
-///   or CLI `-d` / `--delimiter` when an explicit delimiter is required on ambiguous jagged inputs.
+///   contain embedded semicolons/pipes (`title\na;b\nc;d\n`, `path\na;b;c\nd;e;f\n` -> `b','`).
+///   Use [`CsvReadOptions::delimiter`] or CLI `-d` / `--delimiter` when an explicit delimiter is
+///   required on ambiguous jagged inputs.
 pub fn sniff_delimiter(text: &str) -> u8 {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -298,7 +412,8 @@ pub fn sniff_delimiter(text: &str) -> u8 {
                 && sample.positive_lines.saturating_mul(2) >= sample.line_count)
                 || (sample.line_count >= 3
                     && sample.tail_min >= 2
-                    && sample.tail_min == sample.tail_max));
+                    && sample.tail_min == sample.tail_max
+                    && is_likely_single_banner_table(bytes, &sample, delim)));
 
         if !has_all_lines && !has_strong_partial {
             continue;
@@ -412,13 +527,12 @@ pub fn read_csv_str(text: &str, options: &CsvReadOptions) -> Result<DenseTable, 
             row.push(norm);
         }
 
-        let est_arena_bytes = rect_cells
-            .checked_mul(8)
-            .and_then(|meta| meta.checked_add(total_utf8_bytes))
-            .ok_or_else(|| IoError::ResourceLimitExceeded {
+        let est_arena_bytes = dense_arena_bytes(rect_cells, total_utf8_bytes).ok_or_else(|| {
+            IoError::ResourceLimitExceeded {
                 context: "CSV".to_string(),
                 detail: "arena byte estimate overflowed usize".to_string(),
-            })?;
+            }
+        })?;
         if est_arena_bytes > options.max_bytes {
             return Err(IoError::ResourceLimitExceeded {
                 context: "CSV".to_string(),
@@ -713,5 +827,60 @@ mod tests {
 
         let empty_out = write_csv_string(&DenseTable::empty(), b',').expect("serialize empty");
         assert_eq!(empty_out, "");
+    }
+
+    #[test]
+    fn test_n16b_single_col_semicolon_paths_vs_genuine_single_banner_tables() {
+        // Case 127g: single-column header `path` with semicolon-bearing paths stays single-column (`,`).
+        let case_127g = "path\na;b;c\nd;e;f\n";
+        assert_eq!(sniff_delimiter(case_127g), b',');
+        let t127g = read_csv_str(case_127g, &CsvReadOptions::default()).expect("parse 127g");
+        assert_eq!((t127g.height(), t127g.width()), (3, 1));
+        assert_eq!(t127g.cell(0, 1), Some("a;b;c"));
+
+        // Single-column numeric-semicolon values also stay single-column.
+        let numeric_semi = "codes\n1;2;3\n4;5;6\n";
+        assert_eq!(sniff_delimiter(numeric_semi), b',');
+
+        // Genuine single-banner semicolon tables are still detected as `;`.
+        let banner_multiword = "Quarterly Report\nid;name;price\n1;Sword;100\n2;Shield;150\n";
+        assert_eq!(sniff_delimiter(banner_multiword), b';');
+
+        let banner_comment = "# Exported 2025\na;b;c\nd;e;f\n";
+        assert_eq!(sniff_delimiter(banner_comment), b';');
+
+        let banner_colon = "Summary:\na;b;c\nd;e;f\n";
+        assert_eq!(sniff_delimiter(banner_colon), b';');
+
+        let banner_single_word_with_numeric_data = "Report\nid;name;price\n1;Sword;100\n";
+        assert_eq!(sniff_delimiter(banner_single_word_with_numeric_data), b';');
+
+        // Regression guards: Case 53 (leading blank lines), Case 127h (half-rule), Case 45 (ambiguous).
+        assert_eq!(sniff_delimiter("\n\nid;name\n1;old\n"), b';');
+        assert_eq!(sniff_delimiter("k;v\nonly\nx;y\n"), b';');
+        assert_eq!(sniff_delimiter("id;remark,alias;v\n1;aa,bb;2\n"), b';');
+
+        // Exact DenseArena byte budget alignment (`20 + 300 = 320` for a 1x1 300-byte UTF-8 cell).
+        let cell_300b = "中".repeat(100);
+        let err_319 = read_csv_str(
+            &cell_300b,
+            &CsvReadOptions {
+                delimiter: Some(b','),
+                max_bytes: 319,
+                ..CsvReadOptions::default()
+            },
+        )
+        .expect_err("319 bytes must reject 320-byte DenseArena");
+        assert!(matches!(err_319, IoError::ResourceLimitExceeded { .. }));
+        let ok_320 = read_csv_str(
+            &cell_300b,
+            &CsvReadOptions {
+                delimiter: Some(b','),
+                max_bytes: 320,
+                ..CsvReadOptions::default()
+            },
+        )
+        .expect("320 bytes must fit exact 320-byte DenseArena");
+        assert_eq!(ok_320.cell(0, 0), Some(cell_300b.as_str()));
     }
 }

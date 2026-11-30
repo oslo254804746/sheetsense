@@ -168,10 +168,23 @@ impl CellContent {
     }
 }
 
+#[inline]
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Sanitizes inline control characters (`\r\n` / `\r` / `\n` -> `'↵'`, `\t` -> two spaces,
-/// stripping other C0/C1 control codes) so single-line row borders and banners never wrap or jump.
+/// stripping other C0/C1 control codes and Unicode Bidi control codepoints) so single-line
+/// row borders and banners never wrap, jump, or reverse terminal display direction.
 pub fn sanitize_inline_text(raw: &str) -> Cow<'_, str> {
-    if !raw.chars().any(char::is_control) {
+    if !raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
@@ -186,91 +199,195 @@ pub fn sanitize_inline_text(raw: &str) -> Cow<'_, str> {
             }
             '\n' => out.push('↵'),
             '\t' => out.push_str("  "),
-            c if c.is_control() => {}
+            c if c.is_control() || is_bidi_control(c) => {}
             c => out.push(c),
         }
     }
     Cow::Owned(out)
 }
 
-/// Truncates already-sanitized text in $O(L)$ time so its visual width is `<= budget`.
-fn truncate_sanitized_to_budget(sanitized: &str, budget: usize) -> String {
-    if budget == 0 {
-        return String::new();
+/// Returns `Some(width)` for characters guaranteed to act as additive width boundaries in
+/// `unicode_width::UnicodeWidthStr::width` (never interacting with preceding or following chars):
+/// - Printable ASCII excluding `'0'..='9'`, `'#'`, `'*'` (which combine with `\u{FE0F}` into width-2 keycaps).
+/// - CJK Unified Ideographs (`U+4E00..=U+9FFF`), which always have width 2 and default state.
+#[inline]
+fn safe_wall_width(ch: char) -> Option<usize> {
+    if ch.is_ascii() && !ch.is_ascii_control() && !matches!(ch, '0'..='9' | '#' | '*') {
+        Some(UnicodeWidthChar::width(ch).unwrap_or(0))
+    } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+        Some(2)
+    } else {
+        None
     }
-    let mut out = String::with_capacity(budget.min(256).saturating_mul(4));
+}
+
+#[inline]
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    match s.get(idx..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => idx + ch.len_utf8(),
+        None => s.len(),
+    }
+}
+
+/// Binary-searches the largest UTF-8 char boundary in `span` whose `UnicodeWidthStr::width`
+/// does not exceed `budget`, given `lo` with `width(&span[..lo]) <= budget` and `hi <= span.len()`.
+fn find_cut_in_span(span: &str, mut lo: usize, mut hi: usize, budget: usize) -> (usize, usize) {
+    let mut lo_w = UnicodeWidthStr::width(&span[..lo]);
+    if lo_w > budget {
+        lo = 0;
+        lo_w = 0;
+    }
+    while lo < hi {
+        let raw_mid = lo + (hi - lo) / 2;
+        let mut mid = floor_char_boundary(span, raw_mid);
+        if mid <= lo {
+            mid = next_char_boundary(span, lo);
+        }
+        if mid >= hi {
+            break;
+        }
+        let w = UnicodeWidthStr::width(&span[..mid]);
+        if w <= budget {
+            lo = mid;
+            lo_w = w;
+        } else {
+            hi = mid;
+        }
+    }
+    // Handle local non-monotonic width dips (e.g. U+FE0E text presentation or Khmer coeng)
+    // where `span[..probe]` dips back to `<= budget` right after `lo`.
+    let mut probe = lo;
+    let mut steps = 0usize;
+    while probe < span.len() && steps < 8 {
+        probe = next_char_boundary(span, probe);
+        steps += 1;
+        let w = UnicodeWidthStr::width(&span[..probe]);
+        if w <= budget {
+            lo = probe;
+            lo_w = w;
+        } else if w > budget.saturating_add(4) {
+            break;
+        }
+    }
+    (lo, lo_w)
+}
+
+/// Finds the longest prefix of already-sanitized `sanitized` fitting within `budget` terminal cells
+/// in linear time, returning `(prefix, exact_visual_width, exceeded_budget)`.
+///
+/// Uses safe additive walls for O(1) per-character progress on ASCII/CJK and exponential doubling
+/// probes + bounded binary search on complex spans (combining marks, VS16 keycaps, ZWJ emoji,
+/// regional indicators, ligatures) so even 40,000+ zero-width combining runs stay strictly linear.
+fn fit_sanitized_prefix(sanitized: &str, budget: usize) -> (&str, usize, bool) {
+    if sanitized.is_empty() {
+        return ("", 0, false);
+    }
+
     let mut committed_w = 0usize;
     let mut tail_start = 0usize;
-    let mut prev_was_zwj = false;
+    let mut last_ok_rel = 0usize;
+    let mut probe_stride = budget.saturating_mul(2).max(8);
 
-    for ch in sanitized.chars() {
-        let standalone_additive =
-            !prev_was_zwj && (ch.is_ascii() || ('\u{4e00}'..='\u{9fff}').contains(&ch));
-        if standalone_additive {
-            if tail_start < out.len() {
-                committed_w =
-                    committed_w.saturating_add(UnicodeWidthStr::width(&out[tail_start..]));
+    for (byte_idx, ch) in sanitized.char_indices() {
+        if let Some(wall_w) = safe_wall_width(ch) {
+            if tail_start < byte_idx {
+                let span = &sanitized[tail_start..byte_idx];
+                let span_w = UnicodeWidthStr::width(span);
+                if committed_w.saturating_add(span_w) > budget {
+                    let rem = budget.saturating_sub(committed_w);
+                    let (cut_rel, cut_w) = find_cut_in_span(span, last_ok_rel, span.len(), rem);
+                    let cut_abs = tail_start + cut_rel;
+                    return (&sanitized[..cut_abs], committed_w + cut_w, true);
+                }
+                committed_w += span_w;
             }
-            let ch_w = if ch.is_ascii() {
-                UnicodeWidthChar::width(ch).unwrap_or(0)
-            } else {
-                2
-            };
-            if committed_w.saturating_add(ch_w) > budget {
-                break;
+            if committed_w.saturating_add(wall_w) > budget {
+                return (&sanitized[..byte_idx], committed_w, true);
             }
-            out.push(ch);
-            committed_w += ch_w;
-            tail_start = out.len();
-            prev_was_zwj = false;
+            committed_w += wall_w;
+            tail_start = byte_idx + ch.len_utf8();
+            last_ok_rel = 0;
+            probe_stride = budget.saturating_sub(committed_w).saturating_mul(2).max(8);
         } else {
-            let prev_len = out.len();
-            out.push(ch);
-            let tail_w = UnicodeWidthStr::width(&out[tail_start..]);
-            if committed_w.saturating_add(tail_w) > budget {
-                out.truncate(prev_len);
-                break;
+            let end_idx = byte_idx + ch.len_utf8();
+            let rel_len = end_idx - tail_start;
+            if rel_len >= probe_stride {
+                let span = &sanitized[tail_start..end_idx];
+                let span_w = UnicodeWidthStr::width(span);
+                let total_w = committed_w.saturating_add(span_w);
+                if total_w > budget.saturating_add(4) {
+                    let rem = budget.saturating_sub(committed_w);
+                    let (cut_rel, cut_w) = find_cut_in_span(span, last_ok_rel, span.len(), rem);
+                    let cut_abs = tail_start + cut_rel;
+                    return (&sanitized[..cut_abs], committed_w + cut_w, true);
+                }
+                if total_w <= budget {
+                    last_ok_rel = rel_len;
+                }
+                probe_stride = rel_len
+                    .saturating_mul(2)
+                    .max(probe_stride.saturating_add(8));
             }
-            prev_was_zwj = ch == '\u{200d}';
         }
     }
 
-    out
+    if tail_start < sanitized.len() {
+        let span = &sanitized[tail_start..];
+        let span_w = UnicodeWidthStr::width(span);
+        if committed_w.saturating_add(span_w) > budget {
+            let rem = budget.saturating_sub(committed_w);
+            let (cut_rel, cut_w) = find_cut_in_span(span, last_ok_rel, span.len(), rem);
+            let cut_abs = tail_start + cut_rel;
+            return (&sanitized[..cut_abs], committed_w + cut_w, true);
+        }
+        committed_w += span_w;
+    }
+
+    (sanitized, committed_w, false)
 }
 
 /// Pads or truncates `text` (using `'…'` of width 1 when `width > target_width`) so that
 /// `UnicodeWidthStr::width(&result) == target_width` holds unconditionally for every cell,
-/// including double-width CJK ideographs, fullwidth punctuation, and wide emoji.
+/// including double-width CJK ideographs, fullwidth punctuation, keycap VS16 sequences,
+/// ZWJ emoji, combining marks, and regional indicators.
 pub fn pad_or_truncate_visual(text: &str, target_width: usize) -> String {
     if target_width == 0 {
         return String::new();
     }
 
     let sanitized = sanitize_inline_text(text);
-    // Fast short-circuit when total byte length cannot possibly exceed `target_width` (even if every
-    // 3-byte codepoint had width 2, `len < target_width` implies `width <= len <= target_width`),
-    // or measure once when short enough.
-    if sanitized.len() <= target_width.saturating_mul(4).saturating_add(16) {
-        let current_width = UnicodeWidthStr::width(sanitized.as_ref());
-        if current_width <= target_width {
-            let pad = target_width - current_width;
-            let mut out = String::with_capacity(sanitized.len().saturating_add(pad));
-            out.push_str(sanitized.as_ref());
-            for _ in 0..pad {
-                out.push(' ');
-            }
-            return out;
+    let (fit, fit_w, exceeded) = fit_sanitized_prefix(sanitized.as_ref(), target_width);
+    if !exceeded {
+        let pad = target_width.saturating_sub(fit_w);
+        let mut out = String::with_capacity(fit.len().saturating_add(pad));
+        out.push_str(fit);
+        for _ in 0..pad {
+            out.push(' ');
         }
+        return out;
     }
 
     if target_width == 1 {
         return "…".to_string();
     }
 
-    let mut out = truncate_sanitized_to_budget(sanitized.as_ref(), target_width - 1);
-    out.push('…');
-    let final_w = UnicodeWidthStr::width(out.as_str());
+    let (prefix, prefix_w, _) = fit_sanitized_prefix(sanitized.as_ref(), target_width - 1);
+    let final_w = prefix_w.saturating_add(1);
     let pad = target_width.saturating_sub(final_w);
+    let mut out = String::with_capacity(prefix.len().saturating_add(3 + pad));
+    out.push_str(prefix);
+    out.push('…');
     for _ in 0..pad {
         out.push(' ');
     }
@@ -282,16 +399,17 @@ pub(crate) fn truncate_visual_unpadded(text: &str, max_width: usize) -> String {
         return String::new();
     }
     let sanitized = sanitize_inline_text(text);
-    if sanitized.len() <= max_width.saturating_mul(4).saturating_add(16)
-        && UnicodeWidthStr::width(sanitized.as_ref()) <= max_width
-    {
+    let (_, _, exceeded) = fit_sanitized_prefix(sanitized.as_ref(), max_width);
+    if !exceeded {
         return sanitized.into_owned();
     }
     if max_width == 1 {
         return "…".to_string();
     }
 
-    let mut out = truncate_sanitized_to_budget(sanitized.as_ref(), max_width - 1);
+    let (prefix, _, _) = fit_sanitized_prefix(sanitized.as_ref(), max_width - 1);
+    let mut out = String::with_capacity(prefix.len().saturating_add(3));
+    out.push_str(prefix);
     out.push('…');
     out
 }
@@ -1389,5 +1507,101 @@ mod tests {
         // Incomplete trailing CSI sequences must never panic
         assert_eq!(strip_ansi_codes("abc\x1b[31m红\x1b[0m\x1b[3"), "abc红");
         assert_eq!(strip_ansi_codes("trailing_esc\x1b"), "trailing_esc");
+    }
+
+    #[test]
+    fn test_n13_visual_width_invariant_keycaps_vs16_zwj_regional_and_linear_combining() {
+        let samples = [
+            "1\u{fe0f}2\u{fe0f}3\u{fe0f}4\u{fe0f}5\u{fe0f}6\u{fe0f}",
+            "#\u{FE0F}\u{20E3}#\u{FE0F}\u{20E3}#\u{FE0F}\u{20E3}abcdef",
+            "*\u{FE0F}\u{20E3}0\u{FE0F}\u{20E3}9\u{FE0F}\u{20E3}xyz",
+            "a\u{FE0F}b\u{FE0F}c\u{FE0F}d\u{FE0F}e\u{FE0F}",
+            "\u{2764}\u{FE0F}\u{2764}\u{FE0F}\u{2764}\u{FE0F}\u{2764}\u{FE0F}",
+            "😀\u{FE0E}😀\u{FE0E}😀\u{FE0E}😀\u{FE0E}",
+            "中\u{FE0F}文\u{FE0E}中\u{20DD}文字字字",
+            "👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦xx",
+            "👋🏽👋🏽👋🏽👋🏽hello",
+            "🇨🇳🇺🇸🇯🇵🇩🇪abc",
+            "a\u{0301}\u{0301}b\u{0301}c\u{0301}d\u{0301}e\u{0301}f",
+            "\u{1100}\u{1161}\u{11A8}\u{1100}\u{1161}\u{11A8}\u{1100}\u{1161}abc",
+            "ل\u{0627}ل\u{0627}ل\u{0627}ل\u{0627}abc",
+            "x\u{200D}y\u{200D}z\u{200D}w\u{200D}",
+            "\u{1F468}\u{200D}a\u{1F468}\u{200D}b",
+            "ｆｕｌｌｗｉｄｔｈ全角ＡＢＣ",
+            "\u{00AD}\u{00AD}abc\u{00AD}def",
+        ];
+
+        for sample in samples {
+            for w in 0..=16 {
+                let out = pad_or_truncate_visual(sample, w);
+                assert_eq!(
+                    UnicodeWidthStr::width(out.as_str()),
+                    w,
+                    "pad_or_truncate_visual invariant broken for sample={sample:?} w={w} out={out:?}"
+                );
+                let unpadded = truncate_visual_unpadded(sample, w);
+                assert!(
+                    UnicodeWidthStr::width(unpadded.as_str()) <= w,
+                    "truncate_visual_unpadded exceeded w={w} for sample={sample:?} out={unpadded:?}"
+                );
+            }
+        }
+
+        // Regression check for Case 106 specifically:
+        let case106 =
+            pad_or_truncate_visual("1\u{fe0f}2\u{fe0f}3\u{fe0f}4\u{fe0f}5\u{fe0f}6\u{fe0f}", 7);
+        assert_eq!(UnicodeWidthStr::width(case106.as_str()), 7);
+
+        // Case 105: 40,000 combining marks + visible suffix must complete in linear time
+        // and preserve exact width, and a 40,000 combining-mark string that fits must NOT add `…`.
+        let combining_only = format!("a{}", "\u{0301}".repeat(40_000));
+        let fit = pad_or_truncate_visual(&combining_only, 10);
+        assert_eq!(UnicodeWidthStr::width(fit.as_str()), 10);
+        assert!(!fit.contains('…'));
+
+        for zero_width in ['\u{0301}', '\u{200B}', '\u{FE0F}'] {
+            let mut long_cell = String::with_capacity(40_000 * 3 + 201);
+            long_cell.push('a');
+            for _ in 0..40_000 {
+                long_cell.push(zero_width);
+            }
+            for _ in 0..200 {
+                long_cell.push('z');
+            }
+            let out = pad_or_truncate_visual(&long_cell, 48);
+            assert_eq!(UnicodeWidthStr::width(out.as_str()), 48);
+            assert!(out.ends_with('…'));
+        }
+    }
+
+    #[test]
+    fn test_n15_sanitize_inline_text_strips_bidi_control_codepoints() {
+        let bidi_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let mut nasty = String::from("Bidi");
+        for ch in bidi_chars {
+            nasty.push(ch);
+        }
+        nasty.push_str("gnp.exe");
+
+        let sanitized = sanitize_inline_text(&nasty);
+        assert_eq!(sanitized.as_ref(), "Bidignp.exe");
+        for ch in bidi_chars {
+            assert!(
+                !sanitized.contains(ch),
+                "bidi char U+{:04X} leaked",
+                ch as u32
+            );
+        }
+
+        // Also ensure full ANSI table output never leaks Bidi controls.
+        let left = make_table(&[&["id", "file"], &["1", "safe.png"]]);
+        let right = make_table(&[&["id", "file"], &["1", "Bidi\u{202E}gnp.exe"]]);
+        let diff = compare_tables(&left, &right, &CompareOptions::default()).structured;
+        let ansi = render_ansi(&diff, &CompareOptions::default());
+        assert!(!ansi.contains('\u{202E}'));
+        assert!(ansi.contains("Bidignp.exe"));
     }
 }

@@ -409,7 +409,8 @@ fn golden_duplicate_headers_and_row_moves_shorthand_and_output_file() {
     let written_csv = fs::read_to_string(&out_file).expect("should read written output file");
     let pos_s1 = written_csv.find("s1,gateway").expect("s1 present");
     let pos_s7 = written_csv
-        .find(":->,s7,analytics,team-bi,8086->9086")
+        .find("\n->,s7,analytics,team-bi,8086->9086")
+        .or_else(|| written_csv.find("\n:->,s7,analytics,team-bi,8086->9086"))
         .expect("moved+modified s7 present");
     let pos_s2 = written_csv.find("s2,auth").expect("s2 present");
     let pos_s3 = written_csv.find("s3,users").expect("s3 present");

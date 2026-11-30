@@ -294,18 +294,277 @@ enum CliError {
     StdoutWrite(#[source] io::Error),
 }
 
+const GIT_VALUE_LONG_OPTS: &[&str] = &[
+    "--output-format",
+    "--output",
+    "--delimiter",
+    "--encoding",
+    "--primary-key",
+    "--ignore-column",
+    "--header-mode",
+    "--key-row",
+    "--frozen-rows",
+    "--meta-prefix",
+    "--move-strategy",
+    "--epsilon",
+    "--context-rows",
+    "--context-cols",
+    "--sheet",
+];
+
+const GIT_BOOL_LONG_OPTS: &[&str] = &[
+    "--git",
+    "--strict-encoding",
+    "--unordered",
+    "--ignore-whitespace",
+    "--ignore-case",
+    "--all-rows",
+    "--all-cols",
+    "--no-color",
+    "--exit-code",
+    "--help",
+    "--version",
+];
+
+const GIT_VALUE_SHORT_OPTS: &[u8] = b"fodkI";
+
 fn looks_like_git_mode(arg: &OsStr) -> bool {
+    let Some(s) = arg.to_str() else {
+        return false;
+    };
+    if matches!(s, "." | "000000" | "040000" | "120000" | "160000") {
+        return true;
+    }
+    s.len() == 6 && s.starts_with("100") && s.bytes().all(|b| (b'0'..=b'7').contains(&b))
+}
+
+fn looks_like_git_hex(arg: &OsStr) -> bool {
     let Some(s) = arg.to_str() else {
         return false;
     };
     if s == "." {
         return true;
     }
-    s.len() == 6 && s.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Pre-processes raw CLI arguments when `--git` is active and `--` was not explicitly supplied so
-/// repository paths starting with `-` (e.g. `-table.csv`) are never misinterpreted as CLI flags (`P1-12`).
+fn matches_git_7_sig(raw: &[OsString], start: usize) -> bool {
+    start + 7 <= raw.len()
+        && looks_like_git_hex(&raw[start + 2])
+        && looks_like_git_mode(&raw[start + 3])
+        && looks_like_git_hex(&raw[start + 5])
+        && looks_like_git_mode(&raw[start + 6])
+}
+
+fn looks_like_git_xfrm_msg(arg: &OsStr) -> bool {
+    let Some(s) = arg.to_str() else {
+        return false;
+    };
+    s.contains('\n')
+        || s.starts_with("similarity index ")
+        || s.starts_with("dissimilarity index ")
+        || s.starts_with("rename from ")
+        || s.starts_with("copy from ")
+        || s.starts_with("old mode ")
+        || s.starts_with("new mode ")
+}
+
+fn is_output_opt(s: &str) -> bool {
+    s == "-o"
+        || s == "--output"
+        || s.starts_with("--output=")
+        || (s.len() > 2 && s.as_bytes()[0] == b'-' && s.as_bytes()[1] == b'o')
+}
+
+fn is_help_or_version_opt(arg: &OsStr) -> bool {
+    matches!(arg.to_str(), Some("-h" | "--help" | "-V" | "--version"))
+}
+
+fn is_valid_cli_output_format_token(val: &str) -> bool {
+    matches!(
+        val,
+        "ansi"
+            | "html"
+            | "html-fragment"
+            | "fragment"
+            | "md"
+            | "markdown"
+            | "json"
+            | "csv"
+            | "highlighter"
+            | "tsv"
+    )
+}
+
+/// Returns `(tokens_consumed, is_complete)` if `raw[idx]` is a known CLI option.
+fn known_opt_span(raw: &[OsString], idx: usize) -> Option<(usize, bool)> {
+    let s = raw.get(idx)?.to_str()?;
+    if !s.starts_with('-') || s == "-" || s == "--" {
+        return None;
+    }
+    if GIT_BOOL_LONG_OPTS.contains(&s) || s == "-h" || s == "-V" {
+        return Some((1, true));
+    }
+    if GIT_VALUE_LONG_OPTS.contains(&s) {
+        return if idx + 1 < raw.len() {
+            Some((2, true))
+        } else {
+            Some((1, false))
+        };
+    }
+    if GIT_VALUE_LONG_OPTS.iter().any(|opt| {
+        s.strip_prefix(opt)
+            .is_some_and(|rest| rest.starts_with('='))
+    }) {
+        return Some((1, true));
+    }
+    if s.len() >= 2 && s.as_bytes()[0] == b'-' && s.as_bytes()[1] != b'-' {
+        let short_ch = s.as_bytes()[1];
+        if GIT_VALUE_SHORT_OPTS.contains(&short_ch) {
+            if s.len() == 2 {
+                return if idx + 1 < raw.len() {
+                    Some((2, true))
+                } else {
+                    Some((1, false))
+                };
+            }
+            return Some((1, true));
+        }
+    }
+    None
+}
+
+fn is_complete_known_opt_prefix_with_git(slice: &[OsString]) -> bool {
+    let mut i = 0usize;
+    let mut has_git = false;
+    while i < slice.len() {
+        if slice[i] == "--git" {
+            has_git = true;
+        }
+        let Some((span, complete)) = known_opt_span(slice, i) else {
+            return false;
+        };
+        if !complete || i + span > slice.len() {
+            return false;
+        }
+        i += span;
+    }
+    has_git
+}
+
+/// Parses trailing tokens after a matched 7-arg Git signature as non-output CLI options.
+///
+/// Security invariant (`N-01`): NEVER extracts `-o` / `--output` after the 7-arg Git signature,
+/// and never misinterprets Git's 8/9-arg rename/copy tail (`[rename_to, xfrm_msg]`) as options.
+fn parse_trailing_cli_opts(tail: &[OsString]) -> Option<Vec<OsString>> {
+    if tail.is_empty() {
+        return Some(Vec::new());
+    }
+    if tail.len() == 2 && looks_like_git_xfrm_msg(&tail[1]) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(tail.len());
+    let mut i = 0usize;
+    while i < tail.len() {
+        let s = tail[i].to_str()?;
+        if is_output_opt(s) {
+            return None;
+        }
+        if !s.starts_with('-') || s == "-" || s == "--" {
+            return None;
+        }
+        if GIT_BOOL_LONG_OPTS.contains(&s) || s == "-h" || s == "-V" {
+            out.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        if GIT_VALUE_LONG_OPTS.contains(&s) {
+            out.push(tail[i].clone());
+            if let Some(val) = tail.get(i + 1) {
+                if looks_like_git_xfrm_msg(val) {
+                    return None;
+                }
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if GIT_VALUE_LONG_OPTS.iter().any(|opt| {
+            s.strip_prefix(opt)
+                .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            out.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        if s.len() >= 2 && s.as_bytes()[0] == b'-' && s.as_bytes()[1] != b'-' {
+            let short_ch = s.as_bytes()[1];
+            if GIT_VALUE_SHORT_OPTS.contains(&short_ch) {
+                if s.len() == 2 {
+                    out.push(tail[i].clone());
+                    if let Some(val) = tail.get(i + 1) {
+                        if looks_like_git_xfrm_msg(val) {
+                            return None;
+                        }
+                        out.push(val.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let glued = &s[2..];
+                let plausible = match short_ch {
+                    b'f' => is_valid_cli_output_format_token(glued),
+                    b'd' => parse_cli_delimiter(glued).is_ok(),
+                    _ => false,
+                };
+                if plausible {
+                    out.push(tail[i].clone());
+                    i += 1;
+                    continue;
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    Some(out)
+}
+
+/// Walks leading known CLI options from `raw[1..]` and finds the furthest start index `git_start`
+/// where a valid 7-arg Git signature begins while preserving `--git` in the option set.
+fn find_git_7_after_leading_opts(raw: &[OsString]) -> Option<usize> {
+    let mut i = 1usize;
+    let mut matched = None;
+    while i < raw.len() {
+        if matches_git_7_sig(raw, i) {
+            let git_in_prefix = raw[1..i].iter().any(|a| a == "--git");
+            let git_in_tail = parse_trailing_cli_opts(&raw[i + 7..])
+                .is_some_and(|opts| opts.iter().any(|a| a == "--git"));
+            if git_in_prefix || git_in_tail {
+                matched = Some(i);
+            }
+        }
+        let Some((span, complete)) = known_opt_span(raw, i) else {
+            break;
+        };
+        if !complete || i + span > raw.len() {
+            break;
+        }
+        i += span;
+    }
+    matched
+}
+
+/// Pre-processes raw CLI arguments when `--git` is active so repository paths starting with `-`
+/// (e.g. `-table.csv`, `-f`, `--output=x.csv`, `--`), mode-like filenames (`202401`, `100644`),
+/// 8/9-arg Git rename destinations (`-ovictim.csv`, `--output=victim.csv`), and 1-arg unmerged
+/// conflict paths (`-oconf.csv`, `-dconf.csv`, `-fconf.csv`, `--`) are never misinterpreted as
+/// CLI flags (`N-01`, `N-11`, `P1-12`).
 fn preprocess_git_cli_args<I, T>(raw_iter: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = T>,
@@ -316,74 +575,77 @@ where
         return raw;
     }
 
-    let mut has_git = false;
-    for arg in &raw[1..] {
-        if arg == "--" {
-            return raw;
-        }
-        if arg == "--git" {
-            has_git = true;
-        }
-    }
-    if !has_git {
+    let first_dashdash = raw[1..]
+        .iter()
+        .position(|arg| arg == "--")
+        .map(|off| off + 1);
+    let scan_end = first_dashdash.unwrap_or(raw.len());
+    let has_git_before_dd = raw[1..scan_end].iter().any(|arg| arg == "--git");
+    if !has_git_before_dd {
         return raw;
     }
 
-    const VALUE_LONG_OPTS: &[&str] = &[
-        "--output-format",
-        "--output",
-        "--delimiter",
-        "--encoding",
-        "--primary-key",
-        "--ignore-column",
-        "--header-mode",
-        "--key-row",
-        "--frozen-rows",
-        "--meta-prefix",
-        "--move-strategy",
-        "--epsilon",
-        "--context-rows",
-        "--context-cols",
-        "--sheet",
-    ];
-    const BOOL_LONG_OPTS: &[&str] = &[
-        "--git",
-        "--strict-encoding",
-        "--unordered",
-        "--ignore-whitespace",
-        "--ignore-case",
-        "--all-rows",
-        "--all-cols",
-        "--no-color",
-        "--exit-code",
-        "--help",
-        "--version",
-    ];
-    const VALUE_SHORT_OPTS: &[u8] = b"fodkI";
+    let git_start = find_git_7_after_leading_opts(&raw);
+
+    if let Some(dd) = first_dashdash {
+        let dd_is_git_payload = git_start.is_some_and(|start| {
+            (start..start + 7).contains(&dd)
+                || (dd == start + 7
+                    && raw.len() == start + 9
+                    && looks_like_git_xfrm_msg(&raw[start + 8]))
+        });
+        let dd_is_unmerged_path = git_start.is_none()
+            && dd == raw.len() - 1
+            && raw.len() >= 3
+            && is_complete_known_opt_prefix_with_git(&raw[1..dd]);
+        if !dd_is_git_payload && !dd_is_unmerged_path {
+            return raw;
+        }
+    }
+
+    if let Some(start) = git_start {
+        let mut opt_args: Vec<OsString> = raw[1..start].to_vec();
+        let mut pos_args: Vec<OsString> = Vec::with_capacity(9);
+        pos_args.extend_from_slice(&raw[start..start + 7]);
+
+        let tail = &raw[start + 7..];
+        if !tail.is_empty() {
+            if let Some(trailing_opts) = parse_trailing_cli_opts(tail) {
+                opt_args.extend(trailing_opts);
+            } else {
+                pos_args.extend_from_slice(tail);
+            }
+        }
+
+        let mut out = Vec::with_capacity(1 + opt_args.len() + 1 + pos_args.len());
+        out.push(raw[0].clone());
+        out.extend(opt_args);
+        out.push(OsString::from("--"));
+        out.extend(pos_args);
+        return out;
+    }
+
+    // 1-arg unmerged conflict invocation (`Case 126`): when all preceding tokens form a complete
+    // known CLI option prefix containing `--git`, the sole final token (even `-oconf.csv`,
+    // `-dconf.csv`, `-fconf.csv`, `--output=conf.csv`, `-kconf.csv`, or `--`) is `<PATH>`.
+    if raw.len() >= 3
+        && !is_help_or_version_opt(&raw[raw.len() - 1])
+        && is_complete_known_opt_prefix_with_git(&raw[1..raw.len() - 1])
+    {
+        let last_idx = raw.len() - 1;
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.push(raw[0].clone());
+        out.extend_from_slice(&raw[1..last_idx]);
+        out.push(OsString::from("--"));
+        out.push(raw[last_idx].clone());
+        return out;
+    }
 
     let mut opt_args: Vec<OsString> = Vec::with_capacity(raw.len());
     let mut pos_args: Vec<OsString> = Vec::with_capacity(9);
     let mut idx = 1usize;
 
     while idx < raw.len() {
-        let rem = raw.len() - idx;
-        // If `pos_args` is still empty and the next 7 arguments match Git's
-        // `<PATH> <OLD> <HEX> <MODE> <NEW> <HEX> <MODE>` signature, consume those 7 positional
-        // slots directly (even if `<PATH>` is literally named `-f` or `--output`!), while still
-        // allowing trailing CLI flags such as `--no-color` after the 7th slot when direct callers
-        // pass flags at the end!
-        if pos_args.is_empty()
-            && rem >= 7
-            && looks_like_git_mode(&raw[idx + 3])
-            && looks_like_git_mode(&raw[idx + 6])
-        {
-            for k in 0..7 {
-                pos_args.push(raw[idx + k].clone());
-            }
-            idx += 7;
-            continue;
-        }
-
         let Some(s) = raw[idx].to_str() else {
             pos_args.push(raw[idx].clone());
             idx += 1;
@@ -394,50 +656,22 @@ where
             idx += 1;
             continue;
         }
-
-        if BOOL_LONG_OPTS.contains(&s) || s == "-h" || s == "-V" {
-            opt_args.push(raw[idx].clone());
-            idx += 1;
-            continue;
-        }
-        if VALUE_LONG_OPTS.contains(&s) {
-            opt_args.push(raw[idx].clone());
-            if let Some(val) = raw.get(idx + 1) {
-                opt_args.push(val.clone());
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        if VALUE_LONG_OPTS.iter().any(|opt| {
-            s.strip_prefix(opt)
-                .is_some_and(|rest| rest.starts_with('='))
-        }) {
-            opt_args.push(raw[idx].clone());
-            idx += 1;
-            continue;
-        }
-        if s.len() >= 2 && s.as_bytes()[0] == b'-' && s.as_bytes()[1] != b'-' {
-            let short_ch = s.as_bytes()[1];
-            if VALUE_SHORT_OPTS.contains(&short_ch) {
-                opt_args.push(raw[idx].clone());
-                if s.len() == 2 {
-                    if let Some(val) = raw.get(idx + 1) {
-                        opt_args.push(val.clone());
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                } else {
-                    idx += 1;
-                }
+        if let Some((span, _)) = known_opt_span(&raw, idx) {
+            // Security invariant (`N-01`): once positional arguments have started in `--git` mode,
+            // never extract `-o` / `--output` as an output file flag.
+            if pos_args.is_empty() || !is_output_opt(s) {
+                opt_args.extend_from_slice(&raw[idx..idx + span]);
+                idx += span;
                 continue;
             }
         }
-
-        // Unknown dash-prefixed token (such as `-table.csv` or unmerged `-conflict.csv`):
-        // treat as a positional file path!
+        // Unknown dash-prefixed token before an immediate 7-arg Git signature is a mistyped flag
+        // (e.g. `--no-colour`); otherwise treat it as a positional file path (`-table.csv`).
+        if pos_args.is_empty() && matches_git_7_sig(&raw, idx + 1) {
+            opt_args.push(raw[idx].clone());
+            idx += 1;
+            continue;
+        }
         pos_args.push(raw[idx].clone());
         idx += 1;
     }
@@ -620,6 +854,20 @@ impl Cli {
                 ));
             }
         }
+        for key in &self.primary_keys {
+            if key.trim().is_empty() {
+                return Err(CliError::Usage(format!(
+                    "invalid `--primary-key` column name `{key}`: primary key column name must not be empty or whitespace-only"
+                )));
+            }
+        }
+        for col in &self.ignore_columns {
+            if col.trim().is_empty() {
+                return Err(CliError::Usage(format!(
+                    "invalid `--ignore-column` column name `{col}`: ignored column name must not be empty or whitespace-only"
+                )));
+            }
+        }
         let _ = self.resolved_delimiter()?;
         Ok(())
     }
@@ -638,10 +886,6 @@ fn normalize_git_file_arg(raw: &OsStr) -> Option<&Path> {
 /// Returns `true` when the `NO_COLOR` environment variable is set to a non-empty value.
 fn is_no_color_env_set() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|val| !val.is_empty())
-}
-
-fn filter_non_empty(items: &[String]) -> Vec<String> {
-    items.iter().filter(|s| !s.is_empty()).cloned().collect()
 }
 
 fn render_report(
@@ -727,8 +971,8 @@ fn run(cli: &Cli) -> Result<ExitCode, CliError> {
 
     let mut differ = SheetSense::builder()
         .header_mode(cli.resolve_header_mode())
-        .primary_keys(filter_non_empty(&cli.primary_keys))
-        .ignored_columns(filter_non_empty(&cli.ignore_columns))
+        .primary_keys(&cli.primary_keys)
+        .ignored_columns(&cli.ignore_columns)
         .ordered(!cli.unordered)
         .move_strategy(cli.move_strategy.into_core())
         .context_rows(cli.context_rows)
@@ -1138,5 +1382,376 @@ mod tests {
         let bad_delim = Cli::parse_from_iter(["sheetsense", "a.csv", "b.csv", "-d", "::"])
             .expect("clap parse succeeds");
         assert!(bad_delim.validate_options().is_err());
+    }
+
+    #[test]
+    fn n01_git_9arg_and_8arg_rename_never_extracts_output_flag() {
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let xfrm = "similarity index 90%\nrename from a.csv\nrename to victim\n";
+
+        // 9-arg rename targets that mimic `-o`, `--output=`, `-d`, `-f`, `--no-color`, `--`
+        for dst in [
+            "-ovictim.csv",
+            "--output=victim.csv",
+            "-o",
+            "--output",
+            "-dren.csv",
+            "-fren.csv",
+            "-f",
+            "--no-color",
+            "--",
+        ] {
+            for prefix in [
+                vec!["sheetsense", "--git"],
+                vec!["sheetsense", "--git", "--ignore-whitespace"],
+                vec!["sheetsense", "--git", "-f", "csv"],
+                vec!["sheetsense", "-f", "csv", "--git"],
+            ] {
+                let mut argv = prefix;
+                argv.extend([
+                    "a.csv", "/tmp/old", h1, "100644", dst, h2, "100644", dst, xfrm,
+                ]);
+                let cli = Cli::parse_from_iter(&argv)
+                    .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+                assert!(
+                    cli.output.is_none(),
+                    "N-01 regression: rename target `{dst}` was parsed as `-o/--output` in {argv:?}"
+                );
+                assert_eq!(
+                    cli.resolve_target().expect("git rename target"),
+                    InvocationTarget::GitDriver {
+                        logical_path: PathBuf::from("a.csv"),
+                        old_path: Some(PathBuf::from("/tmp/old")),
+                        new_path: Some(PathBuf::from(dst)),
+                        rename_to: Some(PathBuf::from(dst)),
+                        xfrm_msg: Some(xfrm.to_string()),
+                    }
+                );
+            }
+        }
+
+        // 8-arg and synthetic non-newline 9-arg invocations with `-o` / `--output` after 7th slot
+        for tail in [
+            vec!["-ovictim.csv"],
+            vec!["--output=victim.csv"],
+            vec!["-dren.csv"],
+            vec!["-fren.csv"],
+            vec!["-kren.csv"],
+            vec!["-Iren.csv"],
+            vec!["-o", "victim.csv"],
+            vec!["--output", "victim.csv"],
+        ] {
+            let mut argv = vec![
+                "sheetsense",
+                "--git",
+                "-f",
+                "csv",
+                "a.csv",
+                "/tmp/old",
+                h1,
+                "100644",
+                "/tmp/new",
+                h2,
+                "100644",
+            ];
+            argv.extend(tail.iter().copied());
+            let cli = Cli::parse_from_iter(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert!(
+                cli.output.is_none(),
+                "N-01 regression: trailing {tail:?} set cli.output"
+            );
+            assert!(matches!(
+                cli.resolve_target().expect("git 8/9 target"),
+                InvocationTarget::GitDriver {
+                    rename_to: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        // End-to-end execution check: victim file in workspace must NEVER be overwritten!
+        let dir = std::env::temp_dir().join(format!("sheetsense_n01_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let old_f = dir.join("old.csv");
+        let new_f = dir.join("new.csv");
+        let victim = dir.join("victim.csv");
+        std::fs::write(&old_f, "id,v\n1,a\n").expect("write old");
+        std::fs::write(&new_f, "id,v\n1,b\n").expect("write new");
+        std::fs::write(&victim, "PRECIOUS_DATA\n").expect("write victim");
+
+        let attack_short = format!("-o{}", victim.display());
+        let attack_long = format!("--output={}", victim.display());
+        for attack in [attack_short, attack_long] {
+            let cli = Cli::parse_from_iter([
+                "sheetsense",
+                "--git",
+                "-f",
+                "csv",
+                "a.csv",
+                old_f.to_str().expect("old path"),
+                h1,
+                "100644",
+                new_f.to_str().expect("new path"),
+                h2,
+                "100644",
+                attack.as_str(),
+                xfrm,
+            ])
+            .expect("parse attack argv");
+            assert!(cli.output.is_none());
+            let code = run(&cli).expect("run safe git diff");
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_to_string(&victim).expect("read victim"),
+                "PRECIOUS_DATA\n",
+                "victim file must remain untouched for {attack}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n11_git_mode_like_and_flag_named_paths_with_leading_and_trailing_opts() {
+        assert!(!looks_like_git_mode(OsStr::new("202401")));
+        assert!(!looks_like_git_mode(OsStr::new("202607")));
+        assert!(!looks_like_git_mode(OsStr::new("123456")));
+        for valid in [
+            ".", "000000", "040000", "100644", "100755", "100664", "120000", "160000",
+        ] {
+            assert!(
+                looks_like_git_mode(OsStr::new(valid)),
+                "{valid} should match"
+            );
+        }
+
+        let h1 = "1111111";
+        let h2 = "2222222";
+        for path in [
+            "202401",
+            "202607",
+            "100644",
+            "-f",
+            "--output",
+            "--output=x.csv",
+            "--git",
+            "--help",
+            "-h",
+            "-V",
+            "-table.csv",
+            "--",
+        ] {
+            // Options BEFORE `--git`
+            let cli_before = Cli::parse_from_iter([
+                "sheetsense",
+                "-f",
+                "csv",
+                "--git",
+                path,
+                "/tmp/old",
+                h1,
+                "100644",
+                "/tmp/new",
+                h2,
+                "100644",
+            ])
+            .unwrap_or_else(|e| panic!("before --git failed for path `{path}`: {e}"));
+            assert_eq!(cli_before.output_format, OutputFormat::Csv);
+            assert!(cli_before.output.is_none());
+            assert_eq!(
+                cli_before.resolve_target().expect("target before"),
+                InvocationTarget::GitDriver {
+                    logical_path: PathBuf::from(path),
+                    old_path: Some(PathBuf::from("/tmp/old")),
+                    new_path: Some(PathBuf::from("/tmp/new")),
+                    rename_to: None,
+                    xfrm_msg: None,
+                }
+            );
+
+            // Options BETWEEN `--git` and `<PATH>` + trailing boolean flag `--no-color`
+            let cli_between = Cli::parse_from_iter([
+                "sheetsense",
+                "--git",
+                "-f",
+                "csv",
+                path,
+                "/tmp/old",
+                h1,
+                "100644",
+                "/tmp/new",
+                h2,
+                "100644",
+                "--no-color",
+            ])
+            .unwrap_or_else(|e| panic!("between --git and path `{path}` failed: {e}"));
+            assert_eq!(cli_between.output_format, OutputFormat::Csv);
+            assert!(cli_between.no_color);
+            assert!(cli_between.output.is_none());
+            assert_eq!(
+                cli_between.resolve_target().expect("target between"),
+                InvocationTarget::GitDriver {
+                    logical_path: PathBuf::from(path),
+                    old_path: Some(PathBuf::from("/tmp/old")),
+                    new_path: Some(PathBuf::from("/tmp/new")),
+                    rename_to: None,
+                    xfrm_msg: None,
+                }
+            );
+        }
+
+        // Leading `-o out.txt` BEFORE the 7-arg signature still works as configured output path
+        let cli_leading_out = Cli::parse_from_iter([
+            "sheetsense",
+            "--git",
+            "-f",
+            "csv",
+            "-o",
+            "out.txt",
+            "100644",
+            "/tmp/old",
+            h1,
+            "100644",
+            "/tmp/new",
+            h2,
+            "100644",
+        ])
+        .expect("leading -o before 100644 path");
+        assert_eq!(
+            cli_leading_out.output.as_deref(),
+            Some(Path::new("out.txt"))
+        );
+        assert!(matches!(
+            cli_leading_out.resolve_target().expect("target"),
+            InvocationTarget::GitDriver { ref logical_path, .. } if logical_path == Path::new("100644")
+        ));
+
+        // Adversarial: `--sheet abcdef0` (7-hex) + `<PATH> == "100644"`
+        let cli_hex_sheet = Cli::parse_from_iter([
+            "sheetsense",
+            "--git",
+            "--sheet",
+            "abcdef0",
+            "100644",
+            "/tmp/old",
+            h1,
+            "100644",
+            "/tmp/new",
+            h2,
+            "100644",
+        ])
+        .expect("leading --sheet abcdef0 before 100644 path");
+        assert_eq!(cli_hex_sheet.sheet.as_deref(), Some("abcdef0"));
+        assert!(matches!(
+            cli_hex_sheet.resolve_target().expect("target"),
+            InvocationTarget::GitDriver { ref logical_path, .. } if logical_path == Path::new("100644")
+        ));
+    }
+
+    #[test]
+    fn n11_git_1arg_unmerged_conflict_dash_prefixed_paths() {
+        for (argv, expected_path) in [
+            (vec!["sheetsense", "--git", "-oconf.csv"], "-oconf.csv"),
+            (vec!["sheetsense", "--git", "-dconf.csv"], "-dconf.csv"),
+            (vec!["sheetsense", "--git", "-fconf.csv"], "-fconf.csv"),
+            (
+                vec!["sheetsense", "--git", "--output=conf.csv"],
+                "--output=conf.csv",
+            ),
+            (
+                vec!["sheetsense", "--git", "--sheet=conf.csv"],
+                "--sheet=conf.csv",
+            ),
+            (
+                vec!["sheetsense", "-f", "ansi", "--git", "-kconf.csv"],
+                "-kconf.csv",
+            ),
+            (
+                vec!["sheetsense", "--git", "-f", "csv", "-Iconf.csv"],
+                "-Iconf.csv",
+            ),
+            (vec!["sheetsense", "--git", "--"], "--"),
+            (vec!["sheetsense", "--git", "-f", "csv", "--"], "--"),
+            (
+                vec!["sheetsense", "--git", "--exit-code", "-oconf.csv"],
+                "-oconf.csv",
+            ),
+        ] {
+            let cli = Cli::parse_from_iter(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse unmerged {argv:?}: {e}"));
+            assert!(
+                cli.output.is_none(),
+                "unmerged {argv:?} must not set cli.output"
+            );
+            assert!(
+                cli.primary_keys.is_empty(),
+                "unmerged {argv:?} must not set primary_keys"
+            );
+            assert!(
+                cli.ignore_columns.is_empty(),
+                "unmerged {argv:?} must not set ignore_columns"
+            );
+            assert_eq!(
+                cli.resolve_target().expect("unmerged target"),
+                InvocationTarget::GitUnmerged {
+                    path: PathBuf::from(expected_path),
+                }
+            );
+        }
+
+        // Missing positional args still fails cleanly
+        let zero_git = Cli::parse_from_iter(["sheetsense", "--git"]).expect("parse");
+        assert!(zero_git.resolve_target().is_err());
+
+        let zero_git_opt =
+            Cli::parse_from_iter(["sheetsense", "--git", "-f", "csv"]).expect("parse");
+        assert!(zero_git_opt.resolve_target().is_err());
+
+        // Help still triggers DisplayHelp
+        let help_err = Cli::parse_from_iter(["sheetsense", "--git", "--help"])
+            .expect_err("--help should return DisplayHelp");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn n06_rejects_empty_and_whitespace_primary_key_and_ignore_column() {
+        for bad_args in [
+            vec!["sheetsense", "-k", "", "a.csv", "b.csv"],
+            vec!["sheetsense", "-k", "   ", "a.csv", "b.csv"],
+            vec!["sheetsense", "-k", "id,", "a.csv", "b.csv"],
+            vec!["sheetsense", "-k", ",id", "a.csv", "b.csv"],
+            vec!["sheetsense", "-k", "id,,name", "a.csv", "b.csv"],
+            vec!["sheetsense", "--primary-key=", "a.csv", "b.csv"],
+            vec!["sheetsense", "-I", "", "a.csv", "b.csv"],
+            vec!["sheetsense", "-I", "  ", "a.csv", "b.csv"],
+            vec!["sheetsense", "-I", "updated_at,", "a.csv", "b.csv"],
+            vec!["sheetsense", "--ignore-column=", "a.csv", "b.csv"],
+        ] {
+            let cli = Cli::parse_from_iter(&bad_args)
+                .unwrap_or_else(|e| panic!("clap parse failed for {bad_args:?}: {e}"));
+            let err = cli.validate_options().expect_err(&format!(
+                "expected empty column validation error for {bad_args:?}"
+            ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--primary-key") || msg.contains("--ignore-column"),
+                "error should name the option: {msg}"
+            );
+        }
+
+        // Non-empty padded key with `--ignore-whitespace` remains allowed
+        let padded = Cli::parse_from_iter([
+            "sheetsense",
+            "-k",
+            " id ",
+            "--ignore-whitespace",
+            "a.csv",
+            "b.csv",
+        ])
+        .expect("parse padded key");
+        padded
+            .validate_options()
+            .expect("padded non-empty key should pass CLI validation");
     }
 }

@@ -700,8 +700,12 @@ pub fn build_side_by_side_grid(
         options.move_strategy,
     );
 
-    let (row_units, row_moved, row_is_header) =
-        project_rows_for_strategy(alignment, options.move_strategy);
+    let row_strategy = if options.ordered {
+        options.move_strategy
+    } else {
+        MoveDisplayStrategy::SplitDeleteInsert
+    };
+    let (row_units, row_moved, row_is_header) = project_rows_for_strategy(alignment, row_strategy);
 
     let width = col_units.len();
     let height = row_units.len();
@@ -731,7 +735,7 @@ pub fn build_side_by_side_grid(
         .filter_map(|u| u.right)
         .max()
         .map_or(0, |m| m.saturating_add(1));
-    let mut ignored_by_right = vec![false; max_cb.max(right.width())];
+    let mut ignored_by_right = vec![false; max_cb];
     for (idx, &u) in alignment.col_units_follow.iter().enumerate() {
         if alignment
             .col_ignored_flags

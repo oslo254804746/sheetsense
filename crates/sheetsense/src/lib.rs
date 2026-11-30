@@ -70,6 +70,24 @@ pub enum SheetSenseError {
     Render(#[from] RenderError),
 }
 
+pub(crate) fn validate_sdk_options(options: &CompareOptions) -> Result<(), SheetSenseError> {
+    if let Some(eps) = options.ignore_epsilon {
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(SheetSenseError::InvalidConfig(ConfigError::InvalidEpsilon(
+                format!("{eps}"),
+            )));
+        }
+    }
+    for pk in &options.primary_keys {
+        if pk.trim().is_empty() {
+            return Err(SheetSenseError::InvalidConfig(
+                ConfigError::PrimaryKeyNotFound { key: pk.clone() },
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn materialize_dense_cow(view: &dyn TableView) -> DenseTable {
     if let Some(shared) = view.as_dense_cow() {
         return shared;
@@ -699,6 +717,12 @@ impl TableDiffer {
     }
 
     /// Sets explicit primary key column names for row alignment.
+    ///
+    /// When explicit primary keys are supplied, prefer fallible entry points such as
+    /// [`Self::try_diff_tables`], [`Self::try_diff_workbooks`], [`Self::diff_csv_bytes`],
+    /// [`Self::diff_excel_bytes`], or [`Self::diff_paths`] so empty, missing, duplicate, or
+    /// ignored key columns return [`SheetSenseError::InvalidConfig`]. Invalid explicit primary
+    /// keys never fall back to heuristic primary-key discovery.
     pub fn primary_keys<I, S>(mut self, keys: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -782,17 +806,28 @@ impl TableDiffer {
     }
 
     /// Compares two in-memory [`TableView`]s directly without I/O.
+    ///
+    /// This infallible convenience method skips [`ConfigError`] reporting. Whenever explicit
+    /// `primary_keys` or `ignore_epsilon` are configured, prefer [`Self::try_diff_tables`] so
+    /// missing, empty, ambiguous, or ignored primary keys and invalid `epsilon` values return
+    /// `Err(SheetSenseError::InvalidConfig(_))`. Even when called directly with invalid explicit
+    /// `primary_keys`, alignment never silently falls back to heuristic primary-key discovery.
     pub fn diff_tables(&self, old: &dyn TableView, new: &dyn TableView) -> TableDiffReport {
         TableDiffReport::from_tables(old, new, self.options.clone())
     }
 
-    /// Strictly validates [`CompareOptions`] (including `primary_keys` existence, uniqueness, and
-    /// non-overlap with `ignored_columns`) against `old` and `new` before computing [`TableDiffReport`].
+    /// Strictly validates [`CompareOptions`] (including non-empty `primary_keys` existence,
+    /// uniqueness, non-overlap with `ignored_columns`, and finite non-negative `ignore_epsilon`)
+    /// against `old` and `new` before computing [`TableDiffReport`].
+    ///
+    /// Prefer this method over [`Self::diff_tables`] whenever caller-supplied options may be
+    /// invalid and should fail fast with [`SheetSenseError::InvalidConfig`].
     pub fn try_diff_tables(
         &self,
         old: &dyn TableView,
         new: &dyn TableView,
     ) -> Result<TableDiffReport, SheetSenseError> {
+        validate_sdk_options(&self.options)?;
         validate_options_for_tables(old, new, &self.options)?;
         Ok(self.diff_tables(old, new))
     }
@@ -876,6 +911,12 @@ impl TableDiffer {
     }
 
     /// Diffs two pre-parsed [`WorkbookData`] structures (parallelized across worksheets via `rayon`).
+    ///
+    /// This infallible convenience method skips [`ConfigError`] reporting. Whenever explicit
+    /// `primary_keys` or `ignore_epsilon` are configured, prefer [`Self::try_diff_workbooks`] so
+    /// invalid options return `Err(SheetSenseError::InvalidConfig(_))` before diffing worksheets.
+    /// Even when called directly with invalid explicit `primary_keys`, per-sheet alignment never
+    /// silently falls back to heuristic primary-key discovery.
     pub fn diff_workbooks(
         &self,
         old_wb: Option<&WorkbookData>,
@@ -884,7 +925,12 @@ impl TableDiffer {
         workbook::diff_workbooks(old_wb, new_wb, &self.options)
     }
 
-    /// Strictly validates [`CompareOptions`] across non-empty worksheets and diffs two [`WorkbookData`] structures.
+    /// Strictly validates [`CompareOptions`] across non-empty worksheets (including non-empty
+    /// `primary_keys` and finite non-negative `ignore_epsilon`) and diffs two [`WorkbookData`]
+    /// structures.
+    ///
+    /// Prefer this method over [`Self::diff_workbooks`] whenever caller-supplied options may be
+    /// invalid and should fail fast with [`SheetSenseError::InvalidConfig`].
     pub fn try_diff_workbooks(
         &self,
         old_wb: Option<&WorkbookData>,
@@ -1301,5 +1347,130 @@ mod tests {
         let rep_48 = SheetSense::builder().diff_workbooks(Some(&wb_48_old), Some(&wb_48_new));
         assert!(rep_48.has_changes());
         assert_eq!(rep_48.summary().moved_sheets, 1);
+    }
+
+    #[test]
+    fn n06_sdk_try_diff_rejects_empty_primary_key_and_non_finite_epsilon() {
+        let with_empty_hdr = make_table(&[&["id", "", "val"], &["1", "a", "x"], &["2", "b", "y"]]);
+        let with_empty_hdr_new =
+            make_table(&[&["id", "", "val"], &["2", "b", "y"], &["1", "a", "X"]]);
+        let empty = DenseTable::empty();
+
+        // Empty or whitespace-only explicit primary key must be rejected even when an empty header cell exists or tables are empty.
+        for bad_key in ["", "   "] {
+            let err = SheetSense::builder()
+                .primary_keys([bad_key])
+                .try_diff_tables(&with_empty_hdr, &with_empty_hdr_new)
+                .expect_err("empty/whitespace primary key must error");
+            assert!(matches!(
+                err,
+                SheetSenseError::InvalidConfig(ConfigError::PrimaryKeyNotFound { .. })
+            ));
+
+            let err_empty = SheetSense::builder()
+                .primary_keys([bad_key])
+                .try_diff_tables(&empty, &empty)
+                .expect_err("empty/whitespace primary key on empty tables must error");
+            assert!(matches!(
+                err_empty,
+                SheetSenseError::InvalidConfig(ConfigError::PrimaryKeyNotFound { .. })
+            ));
+
+            let err_wb = SheetSense::builder()
+                .primary_keys([bad_key])
+                .try_diff_workbooks(None, None)
+                .expect_err("empty/whitespace primary key on workbooks must error");
+            assert!(matches!(
+                err_wb,
+                SheetSenseError::InvalidConfig(ConfigError::PrimaryKeyNotFound { .. })
+            ));
+        }
+
+        // Non-finite or negative epsilon must be rejected in both table and workbook fallible entry points.
+        for bad_eps in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.01] {
+            let err_tbl = SheetSense::builder()
+                .ignore_epsilon(Some(bad_eps))
+                .try_diff_tables(&with_empty_hdr, &with_empty_hdr_new)
+                .expect_err("non-finite or negative epsilon must error");
+            assert!(matches!(
+                err_tbl,
+                SheetSenseError::InvalidConfig(ConfigError::InvalidEpsilon(_))
+            ));
+
+            let err_wb = SheetSense::builder()
+                .ignore_epsilon(Some(bad_eps))
+                .try_diff_workbooks(None, None)
+                .expect_err("non-finite or negative epsilon must error on workbooks");
+            assert!(matches!(
+                err_wb,
+                SheetSenseError::InvalidConfig(ConfigError::InvalidEpsilon(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn n15_workbook_html_and_markdown_sanitize_sheet_names_and_badges() {
+        let tbl_old = make_table(&[&["id", "val"], &["1", "a"], &["2", "b"]]);
+        let tbl_new = make_table(&[&["id", "val"], &["1", "a"], &["2", "B"]]);
+        let old_name = "Old\x1b[31m\x07\u{009b}31m\t\r\n<tag>|\u{202e}txt";
+        let new_name = "New\x1b]8;;http://x\x07\u{009b}32m\t\n<script>|\u{202e}exe";
+
+        let old_wb = WorkbookData {
+            sheets: vec![WorkbookSheet {
+                name: old_name.to_string(),
+                table: tbl_old,
+            }],
+        };
+        let new_wb = WorkbookData {
+            sheets: vec![WorkbookSheet {
+                name: new_name.to_string(),
+                table: tbl_new,
+            }],
+        };
+
+        let report = SheetSense::builder().diff_workbooks(Some(&old_wb), Some(&new_wb));
+        assert_eq!(report.summary().renamed_sheets, 1);
+
+        let expected_safe_new = sanitize_inline_text(new_name);
+        let raw_badge = format!("Renamed: {old_name}->{new_name}");
+        let expected_safe_badge = sanitize_inline_text(&raw_badge);
+
+        let html_frag = report.render_html_fragment();
+        assert!(!html_frag.contains('\x1b'));
+        assert!(!html_frag.contains('\x07'));
+        assert!(!html_frag.contains('\u{009b}'));
+        assert!(!html_frag.contains("<script>"));
+        assert!(html_frag.contains(&format!(
+            "data-sheet=\"{}\"",
+            escape_html(&expected_safe_new)
+        )));
+        assert!(html_frag.contains(&format!(
+            "<span class=\"ss-badge\">{}</span>",
+            escape_html(&expected_safe_badge)
+        )));
+
+        let html_page = report.render_html_page_with_options(&HtmlOptions {
+            title: "Title\x1b[31m\x07\n<b>".to_string(),
+            ..HtmlOptions::default()
+        });
+        assert!(!html_page.contains('\x1b'));
+        assert!(!html_page.contains('\x07'));
+        assert!(!html_page.contains("<b>"));
+        assert!(html_page.contains("<title>Title[31m↵&lt;b&gt;</title>"));
+
+        let md = report.render_markdown();
+        assert!(!md.contains('\x1b'));
+        assert!(!md.contains('\x07'));
+        assert!(!md.contains('\u{009b}'));
+        assert!(!md.contains("<script>"));
+        let expected_md_heading = format!(
+            "### {} ({})",
+            escape_markdown_cell(&expected_safe_new),
+            escape_markdown_cell(&expected_safe_badge)
+        );
+        assert!(
+            md.starts_with(&expected_md_heading),
+            "unexpected markdown heading:\n{md}"
+        );
     }
 }

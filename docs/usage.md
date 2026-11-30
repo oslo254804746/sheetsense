@@ -53,8 +53,8 @@ sheetsense --git [OPTIONS] [--] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE
 | `--delimiter <CHAR>` | `-d` | 自动嗅探 | 显式指定单字节输入分隔符（如 `,`、`;`、`\|`、`tab` / `\t`） |
 | `--encoding <ENCODING>` | — | `auto` | 指定 CSV/TSV 输入编码：`auto`、`utf-8`、`utf-16le`、`utf-16be`、`gb18030`（别名 `gbk`、`gb2312`） |
 | `--strict-encoding` | — | `false` | 遇到非法字节序列或 UTF-16 截断尾字节时立即以退出码 `2` 报错，而非替换为 `U+FFFD` |
-| `--primary-key <COL>` | `-k` | 自动推断 | 显式指定主键列名（支持逗号分隔或重复传入；若列名缺失、重复歧义或同时被忽略，返回退出码 `2`） |
-| `--ignore-column <COL>` | `-I` | 无 | 比对与索引时忽略指定列名（支持逗号分隔或重复传入） |
+| `--primary-key <COL>` | `-k` | 自动推断 | 显式指定主键列名（支持逗号分隔或重复传入；若列名为空/纯空白、缺失、重复歧义或同时被忽略，返回退出码 `2`） |
+| `--ignore-column <COL>` | `-I` | 无 | 比对与索引时忽略指定列名（支持逗号分隔或重复传入；空/纯空白列名返回退出码 `2`） |
 | `--header-mode <MODE>` | — | `auto` | 表头模式：`auto`（前 12 行自动探测 + 元数据前缀冻结）、`single`（单行表头）、`multi`（多行冻结表头）、`none`（无表头纯数据矩阵） |
 | `--key-row <N>` | — | `0` | 显式指定存放列名的 0 基行号（配合 `single` 或 `multi` 使用） |
 | `--frozen-rows <N>` | — | 自动 | 显式指定顶部冻结表头总行数（传入 `> 1` 时自动启用多行冻结比对） |
@@ -95,7 +95,7 @@ sheetsense --git [OPTIONS] [--] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE
    *.xlsb  diff=sheetsense
    *.ods   diff=sheetsense
    ```
-2. 在仓库内绑定驱动命令（推荐在末尾附上 `--`，同时 `sheetsense --git` 自身也会自动识别并保护以 `-` 开头的文件路径）：
+2. 在仓库内绑定驱动命令（推荐在末尾附上 `--`；即使未显式传入 `--`，`sheetsense --git` 也会严格保护以 `-` 开头的路径、6 位数字文件名、8/9 参数重命名目标如 `-o*` / `--output=*` 及 1 参数未合并冲突路径，绝不将 Git 位置参数误解析为 `-o/--output` 输出文件）：
    ```bash
    git config diff.sheetsense.command "sheetsense --git --ignore-whitespace --"
    ```
@@ -108,27 +108,37 @@ sheetsense --git [OPTIONS] [--] <PATH> <OLD_FILE> <OLD_HEX> <OLD_MODE> <NEW_FILE
 
 ## 4. 输出格式与 Highlighter 符号说明
 
-当使用 `-f csv` / `-f tsv` 或 SDK 的 `render_highlighter*()` 时，行首动作标记与列结构标记遵循 Daff 1.4 Highlighter 协议（可直接用于 `daff patch` 回放）：
+当使用 `-f csv` / `-f tsv` 或 SDK 的 `render_highlighter*()` 时，默认输出（`HighlighterOptions::default()`，`extended_markers: false`）严格遵循 **Daff 1.4 Highlighter 协议**，可直接交由 `daff 1.4.2 patch` 100% 无损回放：
 
 | 标记符号 | 位置 | 含义说明 |
 | :--- | :--- | :--- |
 | `@:@` | 首行首列 | 无表头纯数据表差异的顶部索引引导行（或显式开启 `always_include_index_row` 时输出） |
 | `!` | 表头上方首列 | 列结构变更行；对应列槽位标记 `+++`（新增列）、`---`（删除列）、`(old_name)`（重命名列）、`:`（移动列）、`:(old_name)`（移动且重命名列） |
 | `@@` | 主表头行首列 | 主列名表头行（Primary Key Header Row） |
-| `@` / `@+++` / `@---` / `@->` / `@+` | 冻结元数据行首列 | 多行冻结表头中的附加元数据行（如 Luban `##type`、`##desc`、`##tag` 的未改、新增、删除、修改或新增列填充） |
-| `+` | 数据行首列 | 原有未修改行在**新增列**中携带了单元格值（确保 `daff patch` 回放时写入新列值而非 `NULL`） |
-| `+++` | 数据行首列 | 整行新增（仅存在于新表） |
-| `---` | 数据行首列 | 整行删除（仅存在于旧表） |
-| `->`（或 `-->`） | 数据行首列 | 行内存在单元格修改；修改单元格格式为 `旧值->新值`。若任意表头或单元格自身包含 `"->"`（例如 `"Lv1->Lv2"`），分隔符单遍自动升级为 `"-->"`（以此类推） |
-| `:` | 数据行首列 | 该行相对于不动主干发生了跨位置移动（Row Move），且单元格内容未修改 |
-| `:->`（或 `:-->`） | 数据行首列 | 该行既发生了位置移动，同时内部单元格也有修改 |
-| `...` | 行首或列槽位 | 被上下文折叠省略的连续未修改行或未修改列（折叠列时始终保留主键列以维持行定位） |
+| `""`（空） | 副表头/数据行首列 | 未修改的上下文行或未修改的冻结副表头元数据行（如 Luban `##type`、`##desc`） |
+| `+` | 副表头/数据行首列 | 原有未修改行在**新增列**中携带了单元格值（含空串 `""`），确保 `daff patch` 回放写入准确值而非 `"NULL"` |
+| `+++` | 副表头/数据行首列 | 整行新增（仅存在于新表，含新增冻结副表头行） |
+| `---` | 副表头/数据行首列 | 整行删除（仅存在于旧表，含删除冻结副表头行） |
+| `->`（或 `-->`） | 副表头/数据行首列 | 行内存在单元格修改（含**移动且修改**的行，与 `daff 1.4.2` 一致以确保 `daff patch` 同时回放行移动与单元格修改）；修改单元格格式为 `旧值->新值`。若任意表头或单元格自身包含 `"->"`（例如 `"Lv1->Lv2"`），分隔符单遍自动升级为 `"-->"`（以此类推） |
+| `:` | 副表头/数据行首列 | 该行相对于不动主干发生了跨位置移动（Row Move），且单元格内容未修改 |
+| `...` | 行首或列槽位 | 被上下文折叠省略的连续未修改行或未修改列（折叠列时始终保留主键列；在存在 `+++` 行或移动列时自动关闭列折叠，并在 `context_cols == 0` 下锚定新增列以避免 `daff patch` 写入 `"NULL"`） |
+
+### 4.1 SheetSense 扩展标记（人类可读视图 / `extended_markers: true`）
+
+在终端 ANSI、HTML、Markdown 人类可读渲染中，以及当 SDK 显式传入 `HighlighterOptions { extended_markers: true, ..Default::default() }` 时，会使用更细粒度的 SheetSense 扩展行标记（该扩展标记面向人类阅读，不用于 `daff 1.4.2 patch`）：
+
+| 扩展标记 | 含义说明 |
+| :--- | :--- |
+| `@` / `@+++` / `@---` / `@->` / `@+` | 多行冻结表头中的附加元数据行（未改、新增、删除、修改或新增列填充） |
+| `:->`（或 `:-->`） | 既发生位置移动又包含单元格修改的数据行 |
 
 ---
 
 ## 5. Rust SDK 详细用法（`sheetsense`）
 
 ### 5.1 单表比对与自定义渲染选项
+
+> **严格配置校验提示**：文件/字节入口（`diff_csv_*`、`diff_tsv_*`、`diff_excel_*`、`diff_paths`）均默认执行严格配置校验；对内存对象执行比对且配置了显式 `primary_keys` 或 `ignore_epsilon` 时，推荐使用可返回 `SheetSenseError::InvalidConfig(ConfigError)` 的 `try_diff_tables` / `try_diff_workbooks`（而非省略错误返回的 `diff_tables` / `diff_workbooks`）。
 
 ```rust
 use sheetsense::{

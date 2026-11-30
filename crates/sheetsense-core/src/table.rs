@@ -316,6 +316,173 @@ impl DenseArena {
             has_oversized,
         })
     }
+
+    fn try_from_sparse(
+        width: usize,
+        height: usize,
+        sorted_unique_entries: &[(u32, u32, String)],
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
+        let total = width
+            .checked_mul(height)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        if total == 0 {
+            return Ok(Self::default());
+        }
+        if total > max_cells {
+            return Err(TableAllocationError::CellLimitExceeded {
+                cells: total,
+                max_cells,
+            });
+        }
+
+        // Fast pass: verify whether in-bounds entries are strictly sorted in row-major order
+        // with unique `(r, c)` coordinates while computing `byte_cap`.
+        let mut is_strictly_sorted = true;
+        let mut prev_idx: Option<usize> = None;
+        let mut byte_cap = 0usize;
+        for &(r_u32, c_u32, ref val) in sorted_unique_entries {
+            let r = r_u32 as usize;
+            let c = c_u32 as usize;
+            if r >= height || c >= width {
+                continue;
+            }
+            let flat_idx = r * width + c;
+            if prev_idx.is_some_and(|prev| flat_idx <= prev) {
+                is_strictly_sorted = false;
+                break;
+            }
+            prev_idx = Some(flat_idx);
+            byte_cap = byte_cap
+                .checked_add(val.len())
+                .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        }
+
+        if is_strictly_sorted {
+            let (_, mut buf, mut offsets, mut lens) =
+                Self::validate_and_reserve(width, height, byte_cap, max_cells, max_bytes)?;
+            let mut has_oversized = false;
+            offsets.push(0);
+            let mut cursor = 0usize;
+
+            for &(r_u32, c_u32, ref val) in sorted_unique_entries {
+                let r = r_u32 as usize;
+                let c = c_u32 as usize;
+                if r >= height || c >= width {
+                    continue;
+                }
+                let target_idx = r * width + c;
+                let gap = target_idx - cursor;
+                if gap > 0 {
+                    let cur_off = buf.len();
+                    offsets.resize(offsets.len() + gap, cur_off);
+                    lens.resize(lens.len() + gap, 0);
+                }
+                buf.push_str(val);
+                offsets.push(buf.len());
+                match u32::try_from(val.len()) {
+                    Ok(len_u32) => lens.push(len_u32),
+                    Err(_) => {
+                        has_oversized = true;
+                        lens.push(u32::MAX);
+                    }
+                }
+                cursor = target_idx + 1;
+            }
+
+            let rem = total - cursor;
+            if rem > 0 {
+                let cur_off = buf.len();
+                offsets.resize(offsets.len() + rem, cur_off);
+                lens.resize(lens.len() + rem, 0);
+            }
+
+            return Ok(Self {
+                buf,
+                offsets,
+                lens,
+                has_oversized,
+            });
+        }
+
+        // Defensive fallback if caller passed unsorted or duplicate `(r, c)` coordinates:
+        // stable-sort by `(r, c)` and keep the last entry per coordinate (last-write-wins).
+        let mut ordered: Vec<(usize, usize)> = Vec::new();
+        ordered
+            .try_reserve(sorted_unique_entries.len().min(total))
+            .map_err(|_| TableAllocationError::OutOfMemory)?;
+        for (orig_idx, &(r_u32, c_u32, _)) in sorted_unique_entries.iter().enumerate() {
+            let r = r_u32 as usize;
+            let c = c_u32 as usize;
+            if r < height && c < width {
+                ordered.push((r * width + c, orig_idx));
+            }
+        }
+        ordered.sort_by_key(|&(flat_idx, orig_idx)| (flat_idx, orig_idx));
+
+        let mut deduped: Vec<(usize, usize)> = Vec::new();
+        for (flat_idx, orig_idx) in ordered {
+            if let Some(last) = deduped.last_mut() {
+                if last.0 == flat_idx {
+                    last.1 = orig_idx;
+                    continue;
+                }
+            }
+            deduped.push((flat_idx, orig_idx));
+        }
+
+        let mut fallback_byte_cap = 0usize;
+        for &(_, orig_idx) in &deduped {
+            if let Some((_, _, val)) = sorted_unique_entries.get(orig_idx) {
+                fallback_byte_cap = fallback_byte_cap
+                    .checked_add(val.len())
+                    .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+            }
+        }
+
+        let (_, mut buf, mut offsets, mut lens) =
+            Self::validate_and_reserve(width, height, fallback_byte_cap, max_cells, max_bytes)?;
+        let mut has_oversized = false;
+        offsets.push(0);
+        let mut cursor = 0usize;
+
+        for (target_idx, orig_idx) in deduped {
+            let val = sorted_unique_entries
+                .get(orig_idx)
+                .map_or("", |(_, _, s)| s.as_str());
+            let gap = target_idx - cursor;
+            if gap > 0 {
+                let cur_off = buf.len();
+                offsets.resize(offsets.len() + gap, cur_off);
+                lens.resize(lens.len() + gap, 0);
+            }
+            buf.push_str(val);
+            offsets.push(buf.len());
+            match u32::try_from(val.len()) {
+                Ok(len_u32) => lens.push(len_u32),
+                Err(_) => {
+                    has_oversized = true;
+                    lens.push(u32::MAX);
+                }
+            }
+            cursor = target_idx + 1;
+        }
+
+        let rem = total - cursor;
+        if rem > 0 {
+            let cur_off = buf.len();
+            offsets.resize(offsets.len() + rem, cur_off);
+            lens.resize(lens.len() + rem, 0);
+        }
+
+        Ok(Self {
+            buf,
+            offsets,
+            lens,
+            has_oversized,
+        })
+    }
 }
 
 /// Contiguous arena-backed row-major in-memory table with $O(1)$ reference-counted cloning.
@@ -338,9 +505,11 @@ impl serde::Serialize for DenseTable {
 
         let total = self.width.saturating_mul(self.height);
         let mut cells = Vec::with_capacity(total);
-        for r in 0..self.height {
-            for c in 0..self.width {
-                cells.push(self.cell(c, r).unwrap_or(""));
+        if self.width > 0 && self.height > 0 {
+            for r in 0..self.height {
+                for c in 0..self.width {
+                    cells.push(self.cell(c, r).unwrap_or(""));
+                }
             }
         }
         DenseTableSer {
@@ -353,17 +522,463 @@ impl serde::Serialize for DenseTable {
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for DenseTable {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        struct DenseTableDe {
-            cells: Vec<String>,
-            width: usize,
-            height: usize,
+struct StreamedCells {
+    buf: String,
+    offsets: Vec<usize>,
+    lens: Vec<u32>,
+    has_oversized: bool,
+}
+
+#[cfg(feature = "serde")]
+impl StreamedCells {
+    fn finalize(
+        mut self,
+        width: usize,
+        height: usize,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<DenseTable, TableAllocationError> {
+        if width == 0 || height == 0 {
+            let non_zero_dim = width.max(height);
+            if non_zero_dim > max_cells {
+                return Err(TableAllocationError::CellLimitExceeded {
+                    cells: non_zero_dim,
+                    max_cells,
+                });
+            }
+            return Ok(DenseTable::empty());
         }
 
-        let de = DenseTableDe::deserialize(deserializer)?;
-        Self::try_from_flat(de.width, de.height, de.cells).map_err(serde::de::Error::custom)
+        let total = width
+            .checked_mul(height)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        if total > max_cells {
+            return Err(TableAllocationError::CellLimitExceeded {
+                cells: total,
+                max_cells,
+            });
+        }
+
+        let parsed_cells = self.lens.len();
+        if parsed_cells > total {
+            let trunc_byte_len = self.offsets.get(total).copied().unwrap_or(self.buf.len());
+            self.buf.truncate(trunc_byte_len);
+            self.offsets.truncate(total + 1);
+            self.lens.truncate(total);
+            if self.has_oversized {
+                self.has_oversized = self.lens.iter().enumerate().any(|(i, &l)| {
+                    if l != u32::MAX {
+                        return false;
+                    }
+                    let start = self.offsets.get(i).copied().unwrap_or(0);
+                    let end = self.offsets.get(i + 1).copied().unwrap_or(start);
+                    end.saturating_sub(start) > (u32::MAX as usize)
+                });
+            }
+        }
+
+        let offsets_len = total
+            .checked_add(1)
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let offsets_bytes = offsets_len
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let lens_bytes = total
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        let est_bytes = self
+            .buf
+            .len()
+            .checked_add(offsets_bytes)
+            .and_then(|acc| acc.checked_add(lens_bytes))
+            .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+        if est_bytes > max_bytes {
+            return Err(TableAllocationError::ByteLimitExceeded {
+                bytes: est_bytes,
+                max_bytes,
+            });
+        }
+
+        if parsed_cells < total {
+            let pad = total - parsed_cells;
+            self.offsets
+                .try_reserve_exact(pad)
+                .map_err(|_| TableAllocationError::OutOfMemory)?;
+            self.lens
+                .try_reserve_exact(pad)
+                .map_err(|_| TableAllocationError::OutOfMemory)?;
+            let cur_off = self.buf.len();
+            self.offsets.resize(offsets_len, cur_off);
+            self.lens.resize(total, 0);
+        }
+
+        Ok(DenseTable {
+            arena: Arc::new(DenseArena {
+                buf: self.buf,
+                offsets: self.offsets,
+                lens: self.lens,
+                has_oversized: self.has_oversized,
+            }),
+            width,
+            height,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+struct CellAppendSeed<'a> {
+    cells: &'a mut StreamedCells,
+    max_cells: usize,
+    max_bytes: usize,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::DeserializeSeed<'de> for CellAppendSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct StrVisitor<'a> {
+            cells: &'a mut StreamedCells,
+            max_cells: usize,
+            max_bytes: usize,
+        }
+
+        impl StrVisitor<'_> {
+            fn push_cell<E: serde::de::Error>(&mut self, s: &str) -> Result<(), E> {
+                let next_count = self.cells.lens.len().saturating_add(1);
+                if next_count > self.max_cells {
+                    return Err(E::custom(TableAllocationError::CellLimitExceeded {
+                        cells: next_count,
+                        max_cells: self.max_cells,
+                    }));
+                }
+                let next_buf_len = self.cells.buf.len().checked_add(s.len()).ok_or_else(|| {
+                    E::custom(TableAllocationError::ByteLimitExceeded {
+                        bytes: usize::MAX,
+                        max_bytes: self.max_bytes,
+                    })
+                })?;
+                let offsets_bytes = next_count
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
+                    .ok_or_else(|| {
+                        E::custom(TableAllocationError::ByteLimitExceeded {
+                            bytes: usize::MAX,
+                            max_bytes: self.max_bytes,
+                        })
+                    })?;
+                let lens_bytes = next_count
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .ok_or_else(|| {
+                        E::custom(TableAllocationError::ByteLimitExceeded {
+                            bytes: usize::MAX,
+                            max_bytes: self.max_bytes,
+                        })
+                    })?;
+                let est_bytes = next_buf_len
+                    .checked_add(offsets_bytes)
+                    .and_then(|acc| acc.checked_add(lens_bytes))
+                    .ok_or_else(|| {
+                        E::custom(TableAllocationError::ByteLimitExceeded {
+                            bytes: usize::MAX,
+                            max_bytes: self.max_bytes,
+                        })
+                    })?;
+                if est_bytes > self.max_bytes {
+                    return Err(E::custom(TableAllocationError::ByteLimitExceeded {
+                        bytes: est_bytes,
+                        max_bytes: self.max_bytes,
+                    }));
+                }
+
+                self.cells
+                    .buf
+                    .try_reserve(s.len())
+                    .map_err(|_| E::custom(TableAllocationError::OutOfMemory))?;
+                self.cells
+                    .offsets
+                    .try_reserve(1)
+                    .map_err(|_| E::custom(TableAllocationError::OutOfMemory))?;
+                self.cells
+                    .lens
+                    .try_reserve(1)
+                    .map_err(|_| E::custom(TableAllocationError::OutOfMemory))?;
+
+                self.cells.buf.push_str(s);
+                self.cells.offsets.push(self.cells.buf.len());
+                match u32::try_from(s.len()) {
+                    Ok(len_u32) => self.cells.lens.push(len_u32),
+                    Err(_) => {
+                        self.cells.has_oversized = true;
+                        self.cells.lens.push(u32::MAX);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        impl serde::de::Visitor<'_> for StrVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string cell")
+            }
+
+            fn visit_str<E: serde::de::Error>(mut self, v: &str) -> Result<(), E> {
+                self.push_cell(v)
+            }
+
+            fn visit_string<E: serde::de::Error>(mut self, v: String) -> Result<(), E> {
+                self.push_cell(&v)
+            }
+        }
+
+        deserializer.deserialize_str(StrVisitor {
+            cells: self.cells,
+            max_cells: self.max_cells,
+            max_bytes: self.max_bytes,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+struct BoundedCellsSeed {
+    max_cells: usize,
+    max_bytes: usize,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedCellsSeed {
+    type Value = StreamedCells;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<StreamedCells, D::Error> {
+        struct CellsSeqVisitor {
+            max_cells: usize,
+            max_bytes: usize,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for CellsSeqVisitor {
+            type Value = StreamedCells;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of string cells")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StreamedCells, A::Error> {
+                // Never trust an untrusted size_hint directly; cap initial reservation.
+                let init_cap = seq.size_hint().unwrap_or(0).min(1024);
+                let mut offsets = Vec::with_capacity(init_cap.saturating_add(1));
+                offsets.push(0);
+                let mut cells = StreamedCells {
+                    buf: String::new(),
+                    offsets,
+                    lens: Vec::with_capacity(init_cap),
+                    has_oversized: false,
+                };
+                while seq
+                    .next_element_seed(CellAppendSeed {
+                        cells: &mut cells,
+                        max_cells: self.max_cells,
+                        max_bytes: self.max_bytes,
+                    })?
+                    .is_some()
+                {}
+                Ok(cells)
+            }
+        }
+
+        deserializer.deserialize_seq(CellsSeqVisitor {
+            max_cells: self.max_cells,
+            max_bytes: self.max_bytes,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+fn prevalidate_deserialized_dims(
+    width: usize,
+    height: usize,
+    max_cells: usize,
+    max_bytes: usize,
+) -> Result<(), TableAllocationError> {
+    if width == 0 || height == 0 {
+        let non_zero_dim = width.max(height);
+        if non_zero_dim > max_cells {
+            return Err(TableAllocationError::CellLimitExceeded {
+                cells: non_zero_dim,
+                max_cells,
+            });
+        }
+        return Ok(());
+    }
+    let total = width
+        .checked_mul(height)
+        .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+    if total > max_cells {
+        return Err(TableAllocationError::CellLimitExceeded {
+            cells: total,
+            max_cells,
+        });
+    }
+    let offsets_bytes = total
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
+        .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+    let lens_bytes = total
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+    let meta_bytes = offsets_bytes
+        .checked_add(lens_bytes)
+        .ok_or(TableAllocationError::DimensionsOverflow { width, height })?;
+    if meta_bytes > max_bytes {
+        return Err(TableAllocationError::ByteLimitExceeded {
+            bytes: meta_bytes,
+            max_bytes,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DenseTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum Field {
+            Cells,
+            Width,
+            Height,
+            Ignore,
+        }
+
+        impl<'de> serde::Deserialize<'de> for Field {
+            fn deserialize<D2: serde::Deserializer<'de>>(
+                deserializer: D2,
+            ) -> Result<Self, D2::Error> {
+                struct FieldVisitor;
+
+                impl serde::de::Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("`cells`, `width`, or `height`")
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Field, E> {
+                        Ok(match value {
+                            "cells" => Field::Cells,
+                            "width" => Field::Width,
+                            "height" => Field::Height,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct DenseTableVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DenseTableVisitor {
+            type Value = DenseTable;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("struct DenseTable")
+            }
+
+            fn visit_seq<V: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: V,
+            ) -> Result<DenseTable, V::Error> {
+                let cells = seq
+                    .next_element_seed(BoundedCellsSeed {
+                        max_cells: DEFAULT_MAX_TABLE_CELLS,
+                        max_bytes: DEFAULT_MAX_TABLE_BYTES,
+                    })?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let width: usize = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let height: usize = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                cells
+                    .finalize(
+                        width,
+                        height,
+                        DEFAULT_MAX_TABLE_CELLS,
+                        DEFAULT_MAX_TABLE_BYTES,
+                    )
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_map<V: serde::de::MapAccess<'de>>(
+                self,
+                mut map: V,
+            ) -> Result<DenseTable, V::Error> {
+                let mut cells: Option<StreamedCells> = None;
+                let mut width: Option<usize> = None;
+                let mut height: Option<usize> = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Cells => {
+                            if cells.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cells"));
+                            }
+                            if let (Some(w), Some(h)) = (width, height) {
+                                prevalidate_deserialized_dims(
+                                    w,
+                                    h,
+                                    DEFAULT_MAX_TABLE_CELLS,
+                                    DEFAULT_MAX_TABLE_BYTES,
+                                )
+                                .map_err(serde::de::Error::custom)?;
+                            }
+                            cells = Some(map.next_value_seed(BoundedCellsSeed {
+                                max_cells: DEFAULT_MAX_TABLE_CELLS,
+                                max_bytes: DEFAULT_MAX_TABLE_BYTES,
+                            })?);
+                        }
+                        Field::Width => {
+                            if width.is_some() {
+                                return Err(serde::de::Error::duplicate_field("width"));
+                            }
+                            width = Some(map.next_value()?);
+                        }
+                        Field::Height => {
+                            if height.is_some() {
+                                return Err(serde::de::Error::duplicate_field("height"));
+                            }
+                            height = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let cells = cells.ok_or_else(|| serde::de::Error::missing_field("cells"))?;
+                let width = width.ok_or_else(|| serde::de::Error::missing_field("width"))?;
+                let height = height.ok_or_else(|| serde::de::Error::missing_field("height"))?;
+                cells
+                    .finalize(
+                        width,
+                        height,
+                        DEFAULT_MAX_TABLE_CELLS,
+                        DEFAULT_MAX_TABLE_BYTES,
+                    )
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+
+        const FIELDS: &[&str] = &["cells", "width", "height"];
+        deserializer.deserialize_struct("DenseTable", FIELDS, DenseTableVisitor)
     }
 }
 
@@ -381,11 +996,13 @@ impl DenseTable {
         let height = rows.len();
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         if width == 0 {
-            return Ok(Self {
-                arena: Arc::new(DenseArena::default()),
-                width: 0,
-                height,
-            });
+            if height > max_cells {
+                return Err(TableAllocationError::CellLimitExceeded {
+                    cells: height,
+                    max_cells,
+                });
+            }
+            return Ok(Self::empty());
         }
         let arena = DenseArena::try_from_rows(&rows, width, height, max_cells, max_bytes)?;
         Ok(Self {
@@ -411,13 +1028,49 @@ impl DenseTable {
         max_bytes: usize,
     ) -> Result<Self, TableAllocationError> {
         if width == 0 || height == 0 {
-            return Ok(Self {
-                arena: Arc::new(DenseArena::default()),
-                width,
-                height,
-            });
+            let non_zero_dim = width.max(height);
+            if non_zero_dim > max_cells {
+                return Err(TableAllocationError::CellLimitExceeded {
+                    cells: non_zero_dim,
+                    max_cells,
+                });
+            }
+            return Ok(Self::empty());
         }
         let arena = DenseArena::try_from_flat_slice(&cells, width, height, max_cells, max_bytes)?;
+        Ok(Self {
+            arena: Arc::new(arena),
+            width,
+            height,
+        })
+    }
+
+    /// Fallibly constructs a `DenseTable` directly from sparse `(row, col, value)` entries sorted
+    /// in ascending row-major order without allocating an intermediate `Vec<String>`.
+    pub fn try_from_sparse_with_limits(
+        width: usize,
+        height: usize,
+        sorted_unique_entries: &[(u32, u32, String)],
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> Result<Self, TableAllocationError> {
+        if width == 0 || height == 0 {
+            let non_zero_dim = width.max(height);
+            if non_zero_dim > max_cells {
+                return Err(TableAllocationError::CellLimitExceeded {
+                    cells: non_zero_dim,
+                    max_cells,
+                });
+            }
+            return Ok(Self::empty());
+        }
+        let arena = DenseArena::try_from_sparse(
+            width,
+            height,
+            sorted_unique_entries,
+            max_cells,
+            max_bytes,
+        )?;
         Ok(Self {
             arena: Arc::new(arena),
             width,
@@ -792,134 +1445,587 @@ pub fn normalize_cell(raw: &str, ignore_whitespace: bool, ignore_case: bool) -> 
     }
 }
 
-fn parse_canonical_decimal(raw: &str) -> Option<(bool, &str, &str)> {
-    let trimmed = raw.trim();
+const MAX_PARSED_DECIMAL_ABS_EXP: i128 = 1_000_000_000_000_000_000_000_000_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct NonZeroDecimal<'a> {
+    neg: bool,
+    int_sig: &'a [u8],
+    frac_sig: &'a [u8],
+    exp10: i128,
+}
+
+impl<'a> NonZeroDecimal<'a> {
+    #[inline]
+    fn sig_len(self) -> usize {
+        self.int_sig.len() + self.frac_sig.len()
+    }
+
+    #[inline]
+    fn sig_digit(self, idx: usize) -> u8 {
+        if idx < self.int_sig.len() {
+            self.int_sig[idx] - b'0'
+        } else {
+            self.frac_sig[idx - self.int_sig.len()] - b'0'
+        }
+    }
+
+    #[inline]
+    fn top(self) -> i128 {
+        self.exp10 + (self.sig_len() as i128) - 1
+    }
+
+    #[inline]
+    fn digit(self, place: i128) -> u8 {
+        let top = self.top();
+        if place > top || place < self.exp10 {
+            return 0;
+        }
+        let offset = (top - place) as usize;
+        self.sig_digit(offset)
+    }
+
+    fn eq_exact(self, other: Self) -> bool {
+        if self.neg != other.neg || self.exp10 != other.exp10 {
+            return false;
+        }
+        let len = self.sig_len();
+        if len != other.sig_len() {
+            return false;
+        }
+        (0..len).all(|i| self.sig_digit(i) == other.sig_digit(i))
+    }
+
+    fn cmp_abs(self, other: Self) -> std::cmp::Ordering {
+        let ord = self.top().cmp(&other.top());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        let len_a = self.sig_len();
+        let len_b = other.sig_len();
+        let min_len = len_a.min(len_b);
+        for i in 0..min_len {
+            let da = self.sig_digit(i);
+            let db = other.sig_digit(i);
+            if da != db {
+                return da.cmp(&db);
+            }
+        }
+        len_a.cmp(&len_b)
+    }
+
+    fn cmp_abs_with_eps(self, eps: &OwnedDecimal) -> std::cmp::Ordering {
+        let ord = self.top().cmp(&eps.top());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        let len_a = self.sig_len();
+        let len_b = eps.sig.len();
+        let min_len = len_a.min(len_b);
+        for i in 0..min_len {
+            let da = self.sig_digit(i);
+            let db = eps.sig[i];
+            if da != db {
+                return da.cmp(&db);
+            }
+        }
+        len_a.cmp(&len_b)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ParsedDecimal<'a> {
+    Zero,
+    NonZero(NonZeroDecimal<'a>),
+}
+
+#[derive(Debug, Clone)]
+struct OwnedDecimal {
+    /// Big-endian significant digits `0..=9`, no leading or trailing zeros (non-empty).
+    sig: Vec<u8>,
+    exp10: i128,
+}
+
+impl OwnedDecimal {
+    #[inline]
+    fn top(&self) -> i128 {
+        self.exp10 + (self.sig.len() as i128) - 1
+    }
+}
+
+fn parse_decimal_exponent(bytes: &[u8]) -> Option<Option<i128>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let trimmed = trim_leading_ascii_zeros(digits);
+    if trimmed.is_empty() {
+        return Some(Some(0));
+    }
+    let mut acc: i128 = 0;
+    for &b in trimmed {
+        let d = i128::from(b - b'0');
+        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add(d)) else {
+            return Some(None);
+        };
+        if next > MAX_PARSED_DECIMAL_ABS_EXP {
+            return Some(None);
+        }
+        acc = next;
+    }
+    Some(Some(if neg { -acc } else { acc }))
+}
+
+#[inline]
+fn trim_leading_ascii_zeros(mut s: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = s.split_first() {
+        s = rest;
+    }
+    s
+}
+
+#[inline]
+fn trim_trailing_ascii_zeros(mut s: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = s.split_last() {
+        s = rest;
+    }
+    s
+}
+
+/// Parses standard decimal or scientific notation (`[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?`)
+/// into a canonical zero-allocation representation. Rejects non-finite tokens (`NaN`, `inf`),
+/// thousands separators, underscores, hex literals, and non-ASCII digits.
+fn parse_decimal(raw: &str) -> Option<ParsedDecimal<'_>> {
+    let trimmed = raw.trim().as_bytes();
     if trimmed.is_empty() {
         return None;
     }
-    let (neg, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
+    let (neg, unsigned) = match trimmed[0] {
+        b'-' => (true, &trimmed[1..]),
+        b'+' => (false, &trimmed[1..]),
+        _ => (false, trimmed),
     };
     if unsigned.is_empty() {
         return None;
     }
-    let (int_raw, frac_raw) = match unsigned.split_once('.') {
-        Some((i, f)) => {
-            if f.contains('.') {
-                return None;
-            }
-            (i, f)
+
+    let (mantissa, raw_exp_opt) =
+        if let Some(e_pos) = unsigned.iter().position(|&b| b == b'e' || b == b'E') {
+            let exp_parsed = parse_decimal_exponent(&unsigned[e_pos + 1..])?;
+            (&unsigned[..e_pos], exp_parsed)
+        } else {
+            (unsigned, Some(0))
+        };
+
+    let (int_raw, frac_raw) = if let Some(dot_pos) = mantissa.iter().position(|&b| b == b'.') {
+        let after = &mantissa[dot_pos + 1..];
+        if after.contains(&b'.') {
+            return None;
         }
-        None => (unsigned, ""),
+        (&mantissa[..dot_pos], after)
+    } else {
+        (mantissa, &b""[..])
     };
+
     if int_raw.is_empty() && frac_raw.is_empty() {
         return None;
     }
-    if !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit())
-    {
+    if !int_raw.iter().all(u8::is_ascii_digit) || !frac_raw.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let int_digits = int_raw.trim_start_matches('0');
-    let frac_digits = frac_raw.trim_end_matches('0');
-    let normalized_neg = if int_digits.is_empty() && frac_digits.is_empty() {
-        false
+
+    let int_trimmed = trim_leading_ascii_zeros(int_raw);
+    let frac_trimmed = trim_trailing_ascii_zeros(frac_raw);
+    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+        return Some(ParsedDecimal::Zero);
+    }
+
+    let raw_exp = raw_exp_opt?;
+    let (int_sig, frac_sig, exp10) = if !int_trimmed.is_empty() && !frac_trimmed.is_empty() {
+        let exp10 = raw_exp.checked_sub(frac_trimmed.len() as i128)?;
+        (int_trimmed, frac_trimmed, exp10)
+    } else if int_trimmed.is_empty() {
+        let frac_sig = trim_leading_ascii_zeros(frac_trimmed);
+        let exp10 = raw_exp.checked_sub(frac_trimmed.len() as i128)?;
+        (&b""[..], frac_sig, exp10)
     } else {
-        neg
+        let int_sig = trim_trailing_ascii_zeros(int_trimmed);
+        let tz = int_trimmed.len() - int_sig.len();
+        let exp10 = raw_exp.checked_add(tz as i128)?;
+        (int_sig, &b""[..], exp10)
     };
-    Some((normalized_neg, int_digits, frac_digits))
+
+    if exp10.abs() > MAX_PARSED_DECIMAL_ABS_EXP {
+        return None;
+    }
+
+    Some(ParsedDecimal::NonZero(NonZeroDecimal {
+        neg,
+        int_sig,
+        frac_sig,
+        exp10,
+    }))
 }
 
-fn parse_scaled_i128(
-    neg: bool,
-    int_digits: &str,
-    frac_digits: &str,
-    target_scale: usize,
-) -> Option<i128> {
-    let mut acc: i128 = 0;
-    let mut push_digit = |d: i128| -> Option<()> {
-        acc = acc.checked_mul(10)?;
-        if neg {
-            acc = acc.checked_sub(d)?;
-        } else {
-            acc = acc.checked_add(d)?;
+/// Converts a finite strictly positive IEEE-754 `f64` into its exact decimal representation.
+fn f64_to_exact_decimal(eps: f64) -> OwnedDecimal {
+    const BASE: u64 = 1_000_000_000;
+    let bits = eps.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    let (mut m, mut e2) = if biased_exp == 0 {
+        (frac, -1074_i32)
+    } else {
+        ((1_u64 << 52) | frac, biased_exp - 1075)
+    };
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e2 += tz as i32;
+
+    let mut limbs: Vec<u32> = Vec::with_capacity(90);
+    while m > 0 {
+        limbs.push((m % BASE) as u32);
+        m /= BASE;
+    }
+
+    let mul_limbs = |limbs: &mut Vec<u32>, factor: u64| {
+        let mut carry = 0_u64;
+        for limb in limbs.iter_mut() {
+            let prod = u64::from(*limb) * factor + carry;
+            *limb = (prod % BASE) as u32;
+            carry = prod / BASE;
         }
-        Some(())
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
     };
 
-    for b in int_digits.bytes() {
-        push_digit(i128::from(b - b'0'))?;
+    let mut exp10: i128;
+    if e2 > 0 {
+        let mut rem = e2 as u32;
+        while rem > 0 {
+            let step = rem.min(30);
+            mul_limbs(&mut limbs, 1_u64 << step);
+            rem -= step;
+        }
+        exp10 = 0;
+    } else if e2 < 0 {
+        let mut rem = (-e2) as u32;
+        while rem > 0 {
+            let step = rem.min(13);
+            mul_limbs(&mut limbs, 5_u64.pow(step));
+            rem -= step;
+        }
+        exp10 = i128::from(e2);
+    } else {
+        exp10 = 0;
     }
-    for i in 0..target_scale {
-        let digit = frac_digits
-            .as_bytes()
-            .get(i)
-            .map_or(0, |&b| i128::from(b - b'0'));
-        push_digit(digit)?;
+
+    let mut sig: Vec<u8> = Vec::with_capacity(limbs.len().saturating_mul(9));
+    for (idx, &limb) in limbs.iter().rev().enumerate() {
+        if idx == 0 {
+            let mut buf = [0_u8; 10];
+            let mut n = limb;
+            let mut len = 0usize;
+            while n > 0 {
+                buf[len] = (n % 10) as u8;
+                n /= 10;
+                len += 1;
+            }
+            for k in (0..len).rev() {
+                sig.push(buf[k]);
+            }
+        } else {
+            let mut div = 100_000_000_u32;
+            let mut n = limb;
+            for _ in 0..9 {
+                sig.push((n / div) as u8);
+                n %= div;
+                div /= 10;
+            }
+        }
     }
-    Some(acc)
+
+    while sig.last() == Some(&0) {
+        sig.pop();
+        exp10 += 1;
+    }
+
+    OwnedDecimal { sig, exp10 }
 }
 
-/// Exact-first numeric tolerance comparison supporting arbitrary-precision integer distinction
-/// (e.g. `2^53` vs `2^53 + 1` under `eps = 0.0`) and 128-bit scaled fixed-point arithmetic before
-/// falling back to IEEE-754 `f64` for scientific notation.
+fn highest_nonzero_place_below(x: NonZeroDecimal<'_>, limit_p: i128) -> Option<i128> {
+    if x.exp10 >= limit_p {
+        return None;
+    }
+    let top = x.top();
+    if top < limit_p {
+        return Some(top);
+    }
+    let mut p = limit_p - 1;
+    while p >= x.exp10 {
+        if x.digit(p) != 0 {
+            return Some(p);
+        }
+        p -= 1;
+    }
+    None
+}
+
+/// Compares `tail_a(< limit_p)` against `tail_b(< limit_p)` in `O(sig_len_a + sig_len_b)` time,
+/// independent of exponent magnitude.
+fn cmp_tail(a: NonZeroDecimal<'_>, b: NonZeroDecimal<'_>, limit_p: i128) -> std::cmp::Ordering {
+    match (
+        highest_nonzero_place_below(a, limit_p),
+        highest_nonzero_place_below(b, limit_p),
+    ) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            if pa != pb {
+                return pa.cmp(&pb);
+            }
+            let stop = a.exp10.max(b.exp10);
+            let mut p = pa;
+            while p >= stop {
+                let da = a.digit(p);
+                let db = b.digit(p);
+                if da != db {
+                    return da.cmp(&db);
+                }
+                p -= 1;
+            }
+            b.exp10.cmp(&a.exp10)
+        }
+    }
+}
+
+/// Returns `true` iff `tail_a(< k) + tail_b(< k) <= 10^k` in `O(sig_len_a + sig_len_b)` time.
+fn sum_tails_le_pow10(a: NonZeroDecimal<'_>, b: NonZeroDecimal<'_>, mut k: i128) -> bool {
+    loop {
+        let p = k - 1;
+        let s = a.digit(p) + b.digit(p);
+        if s <= 8 {
+            return true;
+        }
+        if s >= 11 {
+            return false;
+        }
+        if s == 10 {
+            return a.exp10 >= p && b.exp10 >= p;
+        }
+        k = p;
+    }
+}
+
+fn strip_leading_zero_digits(v: &mut Vec<u8>) {
+    let first_nz = v.iter().position(|&d| d != 0).unwrap_or(v.len());
+    if first_nz > 0 {
+        v.drain(..first_nz);
+    }
+}
+
+fn cmp_be_digits(lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+    lhs.len().cmp(&rhs.len()).then_with(|| lhs.cmp(rhs))
+}
+
+fn add_one_be(digits: &[u8]) -> Vec<u8> {
+    let mut out = digits.to_vec();
+    let mut carry = 1_u8;
+    for d in out.iter_mut().rev() {
+        let s = *d + carry;
+        if s >= 10 {
+            *d = s - 10;
+            carry = 1;
+        } else {
+            *d = s;
+            carry = 0;
+            break;
+        }
+    }
+    if carry > 0 {
+        out.insert(0, carry);
+    }
+    out
+}
+
+fn add_windows(a: NonZeroDecimal<'_>, b: NonZeroDecimal<'_>, hi_p: i128, k: i128) -> Vec<u8> {
+    if hi_p < k {
+        return Vec::new();
+    }
+    let len = (hi_p - k + 1) as usize;
+    let mut out = vec![0_u8; len + 1];
+    let mut carry = 0_u8;
+    for i in 0..len {
+        let p = k + (i as i128);
+        let s = a.digit(p) + b.digit(p) + carry;
+        out[len - i] = s % 10;
+        carry = s / 10;
+    }
+    out[0] = carry;
+    strip_leading_zero_digits(&mut out);
+    out
+}
+
+fn sub_windows_pos(
+    a: NonZeroDecimal<'_>,
+    b: NonZeroDecimal<'_>,
+    hi_p: i128,
+    k: i128,
+    leading_one: bool,
+) -> Vec<u8> {
+    if hi_p < k {
+        return if leading_one { vec![1] } else { Vec::new() };
+    }
+    let len = (hi_p - k + 1) as usize;
+    let extra = usize::from(leading_one);
+    let mut out = vec![0_u8; len + extra];
+    let mut borrow = 0_i8;
+    for i in 0..len {
+        let p = k + (i as i128);
+        let mut diff = (a.digit(p) as i8) - (b.digit(p) as i8) - borrow;
+        if diff < 0 {
+            diff += 10;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out[len + extra - 1 - i] = diff as u8;
+    }
+    if leading_one {
+        out[0] = (1 - borrow) as u8;
+    }
+    strip_leading_zero_digits(&mut out);
+    out
+}
+
+fn abs_diff_le_eps(a: NonZeroDecimal<'_>, b: NonZeroDecimal<'_>, eps: &OwnedDecimal) -> bool {
+    if a.neg != b.neg {
+        // Opposite signs: `|a - b| = |a| + |b|`.
+        let max_top = a.top().max(b.top());
+        let eps_top = eps.top();
+        if max_top > eps_top {
+            return false;
+        }
+        if max_top < eps_top - 1 {
+            return true;
+        }
+        let k = eps.exp10;
+        let s_hi = add_windows(a, b, max_top, k);
+        match cmp_be_digits(&s_hi, &eps.sig) {
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => a.exp10 >= k && b.exp10 >= k,
+            std::cmp::Ordering::Less => {
+                let s_hi_plus_1 = add_one_be(&s_hi);
+                match cmp_be_digits(&s_hi_plus_1, &eps.sig) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => sum_tails_le_pow10(a, b, k),
+                    std::cmp::Ordering::Greater => false,
+                }
+            }
+        }
+    } else {
+        // Same sign: `|a - b| = ||a| - |b||`. Order so `|hi| > |lo|`.
+        let (hi, lo) = match a.cmp_abs(b) {
+            std::cmp::Ordering::Greater => (a, b),
+            std::cmp::Ordering::Less => (b, a),
+            std::cmp::Ordering::Equal => return true,
+        };
+
+        let p_hi = if hi.top() > lo.top() {
+            hi.top()
+        } else {
+            let top = hi.top();
+            let mut p = top;
+            while hi.digit(p) == lo.digit(p) {
+                p -= 1;
+            }
+            p
+        };
+
+        let delta = hi.digit(p_hi) - lo.digit(p_hi);
+        let borrow = delta == 1 && cmp_tail(hi, lo, p_hi) == std::cmp::Ordering::Less;
+        let eps_top = eps.top();
+        let k = eps.exp10;
+
+        if !borrow {
+            if p_hi > eps_top {
+                return false;
+            }
+            if p_hi < eps_top {
+                return true;
+            }
+            let d_win = sub_windows_pos(hi, lo, p_hi, k, false);
+            match cmp_tail(hi, lo, k) {
+                std::cmp::Ordering::Greater => {
+                    cmp_be_digits(&d_win, &eps.sig) == std::cmp::Ordering::Less
+                }
+                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {
+                    cmp_be_digits(&d_win, &eps.sig) != std::cmp::Ordering::Greater
+                }
+            }
+        } else {
+            let mut p_nz = p_hi - 1;
+            while hi.digit(p_nz) == 0 && lo.digit(p_nz) == 9 {
+                p_nz -= 1;
+            }
+            if p_nz > eps_top {
+                return false;
+            }
+            if p_nz + 1 < eps_top {
+                return true;
+            }
+            let d_win = sub_windows_pos(hi, lo, p_nz, k, true);
+            match cmp_tail(hi, lo, k) {
+                std::cmp::Ordering::Greater => {
+                    cmp_be_digits(&d_win, &eps.sig) == std::cmp::Ordering::Less
+                }
+                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {
+                    cmp_be_digits(&d_win, &eps.sig) != std::cmp::Ordering::Greater
+                }
+            }
+        }
+    }
+}
+
+/// Exact arbitrary-precision decimal numeric tolerance comparison supporting both standard
+/// decimal and scientific notation strings (`[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?`) without
+/// lossy `f64` rounding.
 pub fn numbers_within_epsilon(a: &str, b: &str, eps: f64) -> bool {
     if eps.is_nan() || eps < 0.0 {
         return false;
     }
+
+    let (Some(da), Some(db)) = (parse_decimal(a), parse_decimal(b)) else {
+        return false;
+    };
+
     if !eps.is_finite() {
-        return a.trim().parse::<f64>().is_ok_and(f64::is_finite)
-            && b.trim().parse::<f64>().is_ok_and(f64::is_finite);
+        return true;
     }
 
-    if let (Some((na, ia, fa)), Some((nb, ib, fb))) =
-        (parse_canonical_decimal(a), parse_canonical_decimal(b))
-    {
-        if (na, ia, fa) == (nb, ib, fb) {
-            return true;
+    match (da, db) {
+        (ParsedDecimal::Zero, ParsedDecimal::Zero) => true,
+        (ParsedDecimal::NonZero(na), ParsedDecimal::NonZero(nb)) if na.eq_exact(nb) => true,
+        _ if eps == 0.0 => false,
+        (ParsedDecimal::NonZero(na), ParsedDecimal::Zero)
+        | (ParsedDecimal::Zero, ParsedDecimal::NonZero(na)) => {
+            let eps_dec = f64_to_exact_decimal(eps);
+            na.cmp_abs_with_eps(&eps_dec) != std::cmp::Ordering::Greater
         }
-        if eps == 0.0 {
-            return false;
+        (ParsedDecimal::NonZero(na), ParsedDecimal::NonZero(nb)) => {
+            let eps_dec = f64_to_exact_decimal(eps);
+            abs_diff_le_eps(na, nb, &eps_dec)
         }
-        if fa.is_empty() && fb.is_empty() {
-            if eps < 1.0 {
-                return false;
-            }
-            if let (Some(va), Some(vb)) = (
-                parse_scaled_i128(na, ia, "", 0),
-                parse_scaled_i128(nb, ib, "", 0),
-            ) {
-                let diff = va.abs_diff(vb);
-                if eps >= (u128::MAX as f64) {
-                    return true;
-                }
-                let max_int_diff = eps.floor() as u128;
-                return diff <= max_int_diff;
-            }
-        } else {
-            let scale = fa.len().max(fb.len());
-            if scale <= 18 {
-                if let (Some(va), Some(vb)) = (
-                    parse_scaled_i128(na, ia, fa, scale),
-                    parse_scaled_i128(nb, ib, fb, scale),
-                ) {
-                    let diff_scaled = va.abs_diff(vb);
-                    if diff_scaled < (1u128 << 53) {
-                        let scale_i32 = i32::try_from(scale).unwrap_or(0);
-                        let pow10 = 10_f64.powi(scale_i32);
-                        return (diff_scaled as f64) / pow10 <= eps * (1.0 + 1e-12);
-                    }
-                }
-            }
-        }
-    }
-
-    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-        (Ok(fa), Ok(fb)) => fa.is_finite() && fb.is_finite() && (fa - fb).abs() <= eps,
-        _ => false,
     }
 }
 
@@ -1559,11 +2665,11 @@ mod tests {
 
         let zero_cols = DenseTable::new(vec![vec![], vec![]]);
         assert_eq!(zero_cols.width(), 0);
-        assert_eq!(zero_cols.height(), 2);
+        assert_eq!(zero_cols.height(), 0);
+        assert_eq!(zero_cols, DenseTable::empty());
         assert!(zero_cols.is_effectively_empty());
         assert_eq!(zero_cols.cell(0, 0), None);
-        assert!(zero_cols.row_equals_exact(0, &zero_cols, 1));
-        assert!(!zero_cols.row_equals_exact(2, &zero_cols, 0));
+        assert!(!zero_cols.row_equals_exact(0, &zero_cols, 0));
 
         let mut jagged = DenseTable::new(vec![
             vec![s("id"), s("name")],

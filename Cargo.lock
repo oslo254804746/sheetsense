@@ -579,9 +579,12 @@ dependencies = [
  "calamine",
  "csv",
  "encoding_rs",
+ "quick-xml",
  "rust_xlsxwriter",
+ "rustc-hash",
  "sheetsense-core",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

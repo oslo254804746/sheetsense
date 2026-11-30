@@ -6,6 +6,7 @@
 pub mod csv_io;
 pub mod encoding;
 pub mod error;
+mod excel_guard;
 pub mod excel_io;
 
 pub use csv_io::{

@@ -121,6 +121,9 @@ pub fn validate_options_for_tables(
         };
         let w = non_empty.width();
         for pk in &options.primary_keys {
+            if pk.trim().is_empty() {
+                return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+            }
             let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
             let matches_count = (0..w)
                 .filter(|&c| {
@@ -149,6 +152,9 @@ pub fn validate_options_for_tables(
     let wa = left.width();
     let wb = right.width();
     for pk in &options.primary_keys {
+        if pk.trim().is_empty() {
+            return Err(ConfigError::PrimaryKeyNotFound { key: pk.clone() });
+        }
         let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
         let cnt_a = (0..wa)
             .filter(|&ca| {
@@ -548,7 +554,13 @@ impl ColOccurrence {
 struct RowHeaderProfile {
     occ: FxHashMap<String, ColOccurrence>,
     populated: usize,
+    first_populated_col: Option<usize>,
     has_numeric: bool,
+    has_digit_cell: bool,
+    has_whitespace_cell: bool,
+    has_colon_cell: bool,
+    all_clean_ident: bool,
+    all_lowercase_ident: bool,
     starts_with_meta: bool,
 }
 
@@ -557,6 +569,41 @@ fn is_pure_number(s: &str) -> bool {
     !trimmed.is_empty()
         && trimmed.bytes().any(|b| b.is_ascii_digit())
         && trimmed.parse::<f64>().is_ok_and(|v| v.is_finite())
+}
+
+fn is_clean_header_token(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.bytes().any(|b| b.is_ascii_digit())
+        && !trimmed.contains(':')
+        && !trimmed.contains('/')
+        && trimmed.chars().any(char::is_alphabetic)
+}
+
+fn is_lowercase_ident_token(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && trimmed.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+fn row_followed_by_numeric(table: &dyn TableView, row: usize, meta_pfx: Option<&str>) -> bool {
+    let next_r = row.saturating_add(1);
+    if next_r >= table.height() {
+        return false;
+    }
+    if meta_pfx.is_some_and(|pfx| col0_starts_with_prefix(table, next_r, pfx)) {
+        return false;
+    }
+    (0..table.width()).any(|c| table.cell(c, next_r).is_some_and(is_pure_number))
+}
+
+fn row_populated_count(table: &dyn TableView, row: usize) -> usize {
+    if row >= table.height() {
+        return 0;
+    }
+    (0..table.width())
+        .filter(|&c| table.cell(c, row).is_some_and(|s| !s.trim().is_empty()))
+        .count()
 }
 
 fn col0_starts_with_prefix(table: &dyn TableView, row: usize, prefix: &str) -> bool {
@@ -575,18 +622,48 @@ fn build_row_profile(
     let w = table.width();
     let mut occ: FxHashMap<String, ColOccurrence> = FxHashMap::default();
     let mut populated = 0usize;
+    let mut first_populated_col: Option<usize> = None;
     let mut has_numeric = false;
+    let mut has_digit_cell = false;
+    let mut has_whitespace_cell = false;
+    let mut has_colon_cell = false;
+    let mut all_clean_ident = true;
+    let mut all_lowercase_ident = true;
 
     for col in 0..w {
         let raw = table.cell(col, row).unwrap_or("");
         let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
+        let trimmed = raw.trim();
         if !norm.trim().is_empty() {
+            if first_populated_col.is_none() {
+                first_populated_col = Some(col);
+            }
             populated += 1;
             if is_pure_number(raw) {
                 has_numeric = true;
             }
+            if trimmed.bytes().any(|b| b.is_ascii_digit()) {
+                has_digit_cell = true;
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                has_whitespace_cell = true;
+            }
+            if trimmed.contains(':') {
+                has_colon_cell = true;
+            }
+            if !is_clean_header_token(trimmed) {
+                all_clean_ident = false;
+            }
+            if !is_lowercase_ident_token(trimmed) {
+                all_lowercase_ident = false;
+            }
             occ.entry(norm.into_owned()).or_default().record(col);
         }
+    }
+
+    if populated == 0 {
+        all_clean_ident = false;
+        all_lowercase_ident = false;
     }
 
     let starts_with_meta = meta_prefix.is_some_and(|pfx| col0_starts_with_prefix(table, row, pfx));
@@ -594,7 +671,13 @@ fn build_row_profile(
     RowHeaderProfile {
         occ,
         populated,
+        first_populated_col,
         has_numeric,
+        has_digit_cell,
+        has_whitespace_cell,
+        has_colon_cell,
+        all_clean_ident,
+        all_lowercase_ident,
         starts_with_meta,
     }
 }
@@ -686,7 +769,21 @@ fn detect_headers(
                 .collect();
 
             let is_preamble_banner = |p: &RowHeaderProfile, width: usize| -> bool {
-                p.populated == 0 || (width >= 2 && p.populated == 1 && !p.starts_with_meta)
+                if p.populated == 0 {
+                    return true;
+                }
+                if p.starts_with_meta || width < 2 {
+                    return false;
+                }
+                if p.populated == 1 {
+                    // In 2-column tables, `["", "col_name"]` is a standard unnamed-index header
+                    // (e.g. Pandas CSV export), NOT a left-aligned title banner (`["Title", ""]`).
+                    if width == 2 && p.first_populated_col == Some(1) {
+                        return false;
+                    }
+                    return true;
+                }
+                false
             };
 
             let first_hdr_a = profiles_a
@@ -695,6 +792,19 @@ fn detect_headers(
             let first_hdr_b = profiles_b
                 .iter()
                 .position(|p| !is_preamble_banner(p, wb) && !p.has_numeric && p.populated > 0);
+
+            let followed_num_a: Vec<bool> = (0..scan_a)
+                .map(|ra| row_followed_by_numeric(left, ra, meta_pfx))
+                .collect();
+            let followed_num_b: Vec<bool> = (0..scan_b)
+                .map(|rb| row_followed_by_numeric(right, rb, meta_pfx))
+                .collect();
+            let next_pop_a: Vec<usize> = (0..scan_a)
+                .map(|ra| row_populated_count(left, ra.saturating_add(1)))
+                .collect();
+            let next_pop_b: Vec<usize> = (0..scan_b)
+                .map(|rb| row_populated_count(right, rb.saturating_add(1)))
+                .collect();
 
             #[derive(Debug, Clone, Copy)]
             struct PairMetrics {
@@ -742,39 +852,105 @@ fn detect_headers(
                 }
             }
 
-            let chosen_pair: Option<(usize, usize)> =
-                if let (Some(fa), Some(fb)) = (first_hdr_a, first_hdr_b) {
-                    let pa_f = &profiles_a[fa];
-                    let pb_f = &profiles_b[fb];
-                    let cand_ff = candidates.iter().find(|c| c.ra == fa && c.rb == fb);
+            let chosen_pair: Option<(usize, usize)> = if let (Some(fa), Some(fb)) =
+                (first_hdr_a, first_hdr_b)
+            {
+                let pa_f = &profiles_a[fa];
+                let pb_f = &profiles_b[fb];
+                let cand_ff = candidates.iter().find(|c| c.ra == fa && c.rb == fb);
+                let meta_match = (pa_f.starts_with_meta || pb_f.starts_with_meta)
+                    && cand_ff.is_some_and(|cff| cff.matched_non_numeric >= 1);
 
-                    let prefer_first_pair = cand_ff.is_some_and(|cff| {
-                        let meta_match = (pa_f.starts_with_meta || pb_f.starts_with_meta)
-                            && cff.matched_non_numeric >= 1;
-                        let wider_later_exists = candidates.iter().any(|c| {
-                            (c.ra > fa || c.rb > fb)
-                                && !c.has_numeric
-                                && c.matched_non_numeric > cff.matched_non_numeric
-                                && (profiles_a[c.ra].populated > pa_f.populated
-                                    || profiles_b[c.rb].populated > pb_f.populated)
-                        });
-                        let clean_first_header =
-                            cff.matched_non_numeric >= 1 && !cff.has_numeric && !wider_later_exists;
-                        meta_match || clean_first_header
+                let is_kv_boundary_override = |c: &PairMetrics, cff_matched: usize| -> bool {
+                    if c.ra < fa
+                        || c.rb < fb
+                        || (c.ra == fa && c.rb == fb)
+                        || c.has_numeric
+                        || c.matched_non_numeric < 2
+                        || c.dup_matches > 0
+                    {
+                        return false;
+                    }
+                    if !(followed_num_a[c.ra] && followed_num_b[c.rb]) {
+                        return false;
+                    }
+                    let shifted_not_at_num =
+                        (c.ra == fa || !followed_num_a[fa]) && (c.rb == fb || !followed_num_b[fb]);
+                    if !shifted_not_at_num {
+                        return false;
+                    }
+                    let pa_c = &profiles_a[c.ra];
+                    let pb_c = &profiles_b[c.rb];
+                    if !(pa_c.all_clean_ident && pb_c.all_clean_ident) {
+                        return false;
+                    }
+                    let left_strong = c.ra > fa
+                        && (pa_f.has_digit_cell
+                            || pa_f.has_colon_cell
+                            || (next_pop_a[c.ra] > 0
+                                && pa_f.populated != next_pop_a[c.ra]
+                                && pa_c.populated == next_pop_a[c.ra]));
+                    let right_strong = c.rb > fb
+                        && (pb_f.has_digit_cell
+                            || pb_f.has_colon_cell
+                            || (next_pop_b[c.rb] > 0
+                                && pb_f.populated != next_pop_b[c.rb]
+                                && pb_c.populated == next_pop_b[c.rb]));
+                    let has_ws_preamble = (c.ra > fa && pa_f.has_whitespace_cell)
+                        || (c.rb > fb && pb_f.has_whitespace_cell);
+                    let kv_text_preamble = has_ws_preamble
+                        && pa_c.all_lowercase_ident
+                        && pb_c.all_lowercase_ident
+                        && pa_c.populated >= 3
+                        && pb_c.populated >= 3;
+                    let stronger_exact_match = c.matched_non_numeric > cff_matched
+                        && c.ct >= pa_c.populated.min(pb_c.populated)
+                        && has_ws_preamble;
+                    left_strong || right_strong || kv_text_preamble || stronger_exact_match
+                };
+
+                if meta_match {
+                    Some((fa, fb))
+                } else if let Some(cff) =
+                    cand_ff.filter(|cff| cff.matched_non_numeric >= 1 && !cff.has_numeric)
+                {
+                    let wider_later_exists = candidates.iter().any(|c| {
+                        c.ra >= fa
+                            && c.rb >= fb
+                            && (c.ra > fa || c.rb > fb)
+                            && !c.has_numeric
+                            && c.matched_non_numeric > cff.matched_non_numeric
+                            && (profiles_a[c.ra].populated > pa_f.populated
+                                || profiles_b[c.rb].populated > pb_f.populated)
                     });
+                    let best_kv_boundary = candidates
+                        .iter()
+                        .filter(|c| is_kv_boundary_override(c, cff.matched_non_numeric))
+                        .max_by_key(|c| {
+                            (
+                                c.matched_non_numeric,
+                                c.ct,
+                                Reverse(c.ra + c.rb),
+                                Reverse(c.ra),
+                                Reverse(c.rb),
+                            )
+                        })
+                        .map(|c| (c.ra, c.rb));
 
-                    if prefer_first_pair {
+                    if !wider_later_exists && best_kv_boundary.is_none() {
                         Some((fa, fb))
+                    } else if let Some(kv_pair) = best_kv_boundary {
+                        Some(kv_pair)
                     } else {
                         candidates
                             .iter()
                             .filter(|c| {
-                                if c.matched_non_numeric == 0 {
+                                if c.matched_non_numeric == 0 || c.has_numeric {
                                     return false;
                                 }
-                                // Guard against identical textual data rows `(ra > fa && rb > fb)`
-                                // masquerading as headers when both sides already have full-width
-                                // non-numeric header rows at `(fa, fb)` whose column names were all renamed.
+                                if c.ra < fa || c.rb < fb {
+                                    return false;
+                                }
                                 if c.ra > fa
                                     && c.rb > fb
                                     && profiles_a[c.ra].populated <= pa_f.populated
@@ -786,7 +962,6 @@ fn detect_headers(
                             })
                             .max_by_key(|c| {
                                 (
-                                    !c.has_numeric,
                                     c.matched_non_numeric,
                                     c.ct,
                                     c.dup_matches,
@@ -801,9 +976,34 @@ fn detect_headers(
                 } else {
                     candidates
                         .iter()
-                        .filter(|c| c.matched_non_numeric >= 1 && !c.has_numeric)
+                        .filter(|c| {
+                            if c.matched_non_numeric == 0 || c.has_numeric {
+                                return false;
+                            }
+                            // Preamble banner/blank/numeric rows `< fa` or `< fb` must never
+                            // beat `(fa, fb)` as `key_row` (N-12b).
+                            if c.ra < fa || c.rb < fb {
+                                return false;
+                            }
+                            // Guard against identical textual data rows `(ra > fa && rb > fb)`
+                            // masquerading as headers when both sides already have full-width
+                            // or single-empty-col (e.g., unnamed index / trailing blank)
+                            // non-numeric headers whose column names were all renamed (N-12a).
+                            if c.ra > fa && c.rb > fb {
+                                let first_nearly_full = pa_f.populated.saturating_add(1) >= wa
+                                    && pb_f.populated.saturating_add(1) >= wb;
+                                let same_or_narrower = profiles_a[c.ra].populated <= pa_f.populated
+                                    && profiles_b[c.rb].populated <= pb_f.populated;
+                                let c_is_kv_boundary = is_kv_boundary_override(c, 0);
+                                if (same_or_narrower || first_nearly_full) && !c_is_kv_boundary {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
                         .max_by_key(|c| {
                             (
+                                is_kv_boundary_override(c, 0),
                                 c.matched_non_numeric,
                                 c.ct,
                                 c.dup_matches,
@@ -813,7 +1013,24 @@ fn detect_headers(
                             )
                         })
                         .map(|c| (c.ra, c.rb))
-                };
+                        .or(Some((fa, fb)))
+                }
+            } else {
+                candidates
+                    .iter()
+                    .filter(|c| c.matched_non_numeric >= 1 && !c.has_numeric)
+                    .max_by_key(|c| {
+                        (
+                            c.matched_non_numeric,
+                            c.ct,
+                            c.dup_matches,
+                            Reverse(c.ra + c.rb),
+                            Reverse(c.ra),
+                            Reverse(c.rb),
+                        )
+                    })
+                    .map(|c| (c.ra, c.rb))
+            };
 
             if let Some((ra_best, rb_best)) = chosen_pair {
                 let ha_hdr = extend_meta_frozen_rows(left, ra_best, ha, meta_pfx);
@@ -1559,43 +1776,13 @@ fn align_data_rows(
                 .enumerate()
                 .all(|(i, &(ca, cb))| ca == i && cb == i);
 
-        // Stage 2: Multi-subset high-cardinality unique key indexing (or explicit `primary_keys`).
-        let mut ran_explicit_pk = false;
+        // Stage 2: Explicit `primary_keys` OR multi-subset high-cardinality unique key indexing.
+        // Contract #1 (N-06): Whenever `!options.primary_keys.is_empty()`, NEVER enter heuristic
+        // primary-key discovery even if `align_tables` was called without `validate_options_for_tables`.
         if !options.primary_keys.is_empty() {
-            let pk_set: FxHashSet<String> = options
-                .primary_keys
-                .iter()
-                .map(|pk| {
-                    normalize_cell(pk, options.ignore_whitespace, options.ignore_case).into_owned()
-                })
-                .collect();
-
-            let mut pk_cols: Vec<(usize, usize)> = Vec::new();
-            for (idx, &unit) in col_align.units_follow.iter().enumerate() {
-                if col_align.ignored_flags.get(idx).copied().unwrap_or(false) {
-                    continue;
-                }
-                let Some((ca, cb)) = unit.left.zip(unit.right) else {
-                    continue;
-                };
-                let match_left = hdr.key_row_left.is_some_and(|kr_a| {
-                    let raw = left.cell(ca, kr_a).unwrap_or("");
-                    let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
-                    pk_set.contains(norm.as_ref())
-                });
-                let match_right = hdr.key_row_right.is_some_and(|kr_b| {
-                    let raw = right.cell(cb, kr_b).unwrap_or("");
-                    let norm = normalize_cell(raw, options.ignore_whitespace, options.ignore_case);
-                    pk_set.contains(norm.as_ref())
-                });
-                let is_renamed = col_align.renamed_flags.get(idx).copied().unwrap_or(false);
-                if (match_left && match_right) || (is_renamed && (match_left || match_right)) {
-                    pk_cols.push((ca, cb));
-                }
-            }
-
-            if !pk_cols.is_empty() {
-                ran_explicit_pk = true;
+            if let Some(pk_cols) =
+                resolve_explicit_primary_key_cols(left, right, hdr, col_align, options)
+            {
                 used_key_cols = pk_cols.clone();
                 let pk_interned = InternedPair::new_without_row_hashes(
                     left, right, &pk_cols, ha_hdr, hb_hdr, options,
@@ -1617,9 +1804,7 @@ fn align_data_rows(
                     &mut pending_b,
                 );
             }
-        }
-
-        if !ran_explicit_pk {
+        } else {
             let cardinalities = compute_column_cardinalities(
                 left,
                 right,
@@ -1848,9 +2033,10 @@ fn align_data_rows(
                 )
             };
 
-            // Stage 2.5 (P1-04): When numeric `ignore_epsilon` is active, pair remaining non-blank rows
-            // that have a unique 1-to-1 epsilon match across `left` and `right` even when reordered.
-            if options.ignore_epsilon.is_some() && pending_a.saturating_mul(pending_b) <= 250_000 {
+            // Stage 2.5 (P1-04 / N-14): When numeric `ignore_epsilon` is active, pair remaining
+            // non-blank rows across `left` and `right` even when reordered, scaling smoothly
+            // beyond `N = 500` via an `O(N log N)` sorted numeric window candidate generator.
+            if let Some(eps) = options.ignore_epsilon.filter(|e| !e.is_nan() && *e >= 0.0) {
                 let rem_a: Vec<usize> = (ha_hdr..ha)
                     .filter(|&ra| {
                         row_a_to_b.get(ra).copied().flatten().is_none()
@@ -1878,86 +2064,22 @@ fn align_data_rows(
                     })
                     .collect();
 
-                if !rem_a.is_empty() && !rem_b.is_empty() {
-                    if !options.ordered {
-                        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(rem_a.len());
-                        for &ra in &rem_a {
-                            let mut neighbors = Vec::new();
-                            for (ib, &rb) in rem_b.iter().enumerate() {
-                                if check_rows_eq(ra, rb) {
-                                    neighbors.push(ib);
-                                }
-                            }
-                            adj.push(neighbors);
-                        }
-
-                        let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
-                        let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
-                        let mut stamp = 0usize;
-                        let mut step_budget = 2_000_000usize;
-
-                        for ia in 0..rem_a.len() {
-                            if adj[ia].is_empty() || step_budget == 0 {
-                                continue;
-                            }
-                            stamp = stamp.saturating_add(1);
-                            let _ = kuhn_augment_dfs(
-                                ia,
-                                &adj,
-                                &mut match_b,
-                                &mut visited_b,
-                                stamp,
-                                &mut step_budget,
-                            );
-                        }
-
-                        for (ib, maybe_ia) in match_b.into_iter().enumerate() {
-                            if let Some(ia) = maybe_ia {
-                                let ra = rem_a[ia];
-                                let rb = rem_b[ib];
-                                if let (Some(sa), Some(sb)) =
-                                    (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
-                                {
-                                    *sa = Some(rb);
-                                    *sb = Some(ra);
-                                    pending_a = pending_a.saturating_sub(1);
-                                    pending_b = pending_b.saturating_sub(1);
-                                }
-                            }
-                        }
-                    } else {
-                        let mut deg_a = vec![0u32; rem_a.len()];
-                        let mut first_b_for_a = vec![0usize; rem_a.len()];
-                        let mut deg_b = vec![0u32; rem_b.len()];
-
-                        for (ia, &ra) in rem_a.iter().enumerate() {
-                            for (ib, &rb) in rem_b.iter().enumerate() {
-                                if check_rows_eq(ra, rb) {
-                                    deg_a[ia] = deg_a[ia].saturating_add(1);
-                                    first_b_for_a[ia] = ib;
-                                    deg_b[ib] = deg_b[ib].saturating_add(1);
-                                }
-                            }
-                        }
-
-                        for (ia, &ra) in rem_a.iter().enumerate() {
-                            if deg_a[ia] == 1 {
-                                let ib = first_b_for_a[ia];
-                                if deg_b[ib] == 1 {
-                                    let rb = rem_b[ib];
-                                    if let (Some(sa), Some(sb)) =
-                                        (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
-                                    {
-                                        *sa = Some(rb);
-                                        *sb = Some(ra);
-                                        pending_a = pending_a.saturating_sub(1);
-                                        pending_b = pending_b.saturating_sub(1);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                match_pending_rows_with_epsilon(
+                    left,
+                    right,
+                    left_dense.as_ref(),
+                    right_dense.as_ref(),
+                    &common_cols,
+                    &rem_a,
+                    &rem_b,
+                    eps,
+                    options.ordered,
+                    &check_rows_eq,
+                    &mut row_a_to_b,
+                    &mut row_b_to_a,
+                    &mut pending_a,
+                    &mut pending_b,
+                );
             }
 
             // Pass 1: A forward
@@ -2133,64 +2255,34 @@ fn align_data_rows(
                     }
                 }
 
-                // P1-04: Deterministic maximum bipartite matching (Kuhn's augmenting path algorithm)
-                // when numeric epsilon tolerance creates overlapping candidate intervals.
-                if options.ignore_epsilon.is_some()
-                    && pending_a > 0
-                    && pending_b > 0
-                    && pending_a.saturating_mul(pending_b) <= 250_000
-                {
-                    let rem_a: Vec<usize> = (ha_hdr..ha)
-                        .filter(|&ra| row_a_to_b.get(ra).copied().flatten().is_none())
-                        .collect();
-                    let rem_b: Vec<usize> = (hb_hdr..hb)
-                        .filter(|&rb| row_b_to_a.get(rb).copied().flatten().is_none())
-                        .collect();
+                // P1-04 / N-14: Deterministic maximum bipartite matching when numeric epsilon
+                // tolerance creates overlapping candidate intervals (using sorted numeric window
+                // candidate generation when `pending_a * pending_b > 250_000`).
+                if let Some(eps) = options.ignore_epsilon.filter(|e| !e.is_nan() && *e >= 0.0) {
+                    if pending_a > 0 && pending_b > 0 {
+                        let rem_a: Vec<usize> = (ha_hdr..ha)
+                            .filter(|&ra| row_a_to_b.get(ra).copied().flatten().is_none())
+                            .collect();
+                        let rem_b: Vec<usize> = (hb_hdr..hb)
+                            .filter(|&rb| row_b_to_a.get(rb).copied().flatten().is_none())
+                            .collect();
 
-                    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(rem_a.len());
-                    for &ra in &rem_a {
-                        let mut neighbors = Vec::new();
-                        for (ib, &rb) in rem_b.iter().enumerate() {
-                            if check_rows_eq(ra, rb) {
-                                neighbors.push(ib);
-                            }
-                        }
-                        adj.push(neighbors);
-                    }
-
-                    let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
-                    let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
-                    let mut stamp = 0usize;
-                    let mut step_budget = 2_000_000usize;
-
-                    for ia in 0..rem_a.len() {
-                        if adj[ia].is_empty() || step_budget == 0 {
-                            continue;
-                        }
-                        stamp = stamp.saturating_add(1);
-                        let _ = kuhn_augment_dfs(
-                            ia,
-                            &adj,
-                            &mut match_b,
-                            &mut visited_b,
-                            stamp,
-                            &mut step_budget,
+                        match_pending_rows_with_epsilon(
+                            left,
+                            right,
+                            left_dense.as_ref(),
+                            right_dense.as_ref(),
+                            &common_cols,
+                            &rem_a,
+                            &rem_b,
+                            eps,
+                            false,
+                            &check_rows_eq,
+                            &mut row_a_to_b,
+                            &mut row_b_to_a,
+                            &mut pending_a,
+                            &mut pending_b,
                         );
-                    }
-
-                    for (ib, maybe_ia) in match_b.into_iter().enumerate() {
-                        if let Some(ia) = maybe_ia {
-                            let ra = rem_a[ia];
-                            let rb = rem_b[ib];
-                            if let (Some(sa), Some(sb)) =
-                                (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
-                            {
-                                *sa = Some(rb);
-                                *sb = Some(ra);
-                                pending_a = pending_a.saturating_sub(1);
-                                pending_b = pending_b.saturating_sub(1);
-                            }
-                        }
                     }
                 }
             }
@@ -2232,6 +2324,563 @@ fn align_data_rows(
 
     let (units, flags) = stationary_barrier_merge(&remotes, &locals);
     (units, flags, used_key_cols)
+}
+
+fn resolve_explicit_primary_key_cols(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    hdr: &HeaderDetection,
+    col_align: &ColumnAlignment,
+    options: &CompareOptions,
+) -> Option<Vec<(usize, usize)>> {
+    if options.primary_keys.is_empty() || matches!(options.header_mode, HeaderMode::None) {
+        return None;
+    }
+    let (Some(kr_a), Some(kr_b)) = (hdr.key_row_left, hdr.key_row_right) else {
+        return None;
+    };
+
+    let ignored_set: FxHashSet<String> = options
+        .ignored_columns
+        .iter()
+        .map(|s| normalize_cell(s, options.ignore_whitespace, options.ignore_case).into_owned())
+        .collect();
+
+    let wa = left.width();
+    let wb = right.width();
+    let mut pk_cols: Vec<(usize, usize)> = Vec::with_capacity(options.primary_keys.len());
+    let mut seen_pairs: FxHashSet<(usize, usize)> = FxHashSet::default();
+
+    for pk in &options.primary_keys {
+        if pk.trim().is_empty() {
+            return None;
+        }
+        let pk_norm = normalize_cell(pk, options.ignore_whitespace, options.ignore_case);
+        if ignored_set.contains(pk_norm.as_ref()) {
+            return None;
+        }
+        let cnt_a = (0..wa)
+            .filter(|&ca| {
+                let raw = left.cell(ca, kr_a).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case) == pk_norm
+            })
+            .count();
+        let cnt_b = (0..wb)
+            .filter(|&cb| {
+                let raw = right.cell(cb, kr_b).unwrap_or("");
+                normalize_cell(raw, options.ignore_whitespace, options.ignore_case) == pk_norm
+            })
+            .count();
+        if (cnt_a == 0 && cnt_b == 0) || cnt_a > 1 || cnt_b > 1 {
+            return None;
+        }
+
+        let mut matched_pair: Option<(usize, usize)> = None;
+        let mut hit_count = 0usize;
+        for (idx, &unit) in col_align.units_follow.iter().enumerate() {
+            if col_align.ignored_flags.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some((ca, cb)) = unit.left.zip(unit.right) else {
+                continue;
+            };
+            let na = normalize_cell(
+                left.cell(ca, kr_a).unwrap_or(""),
+                options.ignore_whitespace,
+                options.ignore_case,
+            );
+            let nb = normalize_cell(
+                right.cell(cb, kr_b).unwrap_or(""),
+                options.ignore_whitespace,
+                options.ignore_case,
+            );
+            let is_renamed = col_align.renamed_flags.get(idx).copied().unwrap_or(false);
+            if (na == pk_norm && nb == pk_norm) || (is_renamed && (na == pk_norm || nb == pk_norm))
+            {
+                hit_count += 1;
+                matched_pair = Some((ca, cb));
+            }
+        }
+
+        if hit_count != 1 {
+            return None;
+        }
+        if let Some(pair) = matched_pair {
+            if seen_pairs.insert(pair) {
+                pk_cols.push(pair);
+            }
+        }
+    }
+
+    (!pk_cols.is_empty()).then_some(pk_cols)
+}
+
+#[inline]
+fn parse_finite_f64_sort_key(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(if v == 0.0 { 0.0 } else { v })
+}
+
+#[inline]
+fn epsilon_window_bounds(v: f64, eps: f64) -> (f64, f64) {
+    if !eps.is_finite() {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    let margin = eps * 1e-9 + v.abs().max(1.0) * 1e-12;
+    let lo = v - eps - margin;
+    let hi = v + eps + margin;
+    (
+        if lo.is_finite() {
+            lo
+        } else {
+            f64::NEG_INFINITY
+        },
+        if hi.is_finite() { hi } else { f64::INFINITY },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_numeric_pivot_col(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    rem_a: &[usize],
+    rem_b: &[usize],
+) -> Option<(usize, usize)> {
+    const MAX_SAMPLES: usize = 256;
+    let step_a = (rem_a.len() / MAX_SAMPLES).max(1);
+    let step_b = (rem_b.len() / MAX_SAMPLES).max(1);
+    let sample_cap = rem_a.len().min(MAX_SAMPLES).min(rem_b.len());
+
+    let mut best_score: Option<(bool, usize, usize)> = None;
+    let mut best_pair: Option<(usize, usize)> = None;
+    let mut distinct: FxHashSet<u64> = FxHashSet::default();
+
+    for &(ca, cb) in common_cols {
+        distinct.clear();
+        let mut num_a = 0usize;
+        for &ra in rem_a.iter().step_by(step_a).take(MAX_SAMPLES) {
+            let raw = match left_dense {
+                Some(d) => d.cell(ca, ra).unwrap_or(""),
+                None => left.cell(ca, ra).unwrap_or(""),
+            };
+            if let Some(v) = parse_finite_f64_sort_key(raw) {
+                num_a += 1;
+                distinct.insert(v.to_bits());
+            }
+        }
+        if num_a == 0 {
+            continue;
+        }
+        let dist_a = distinct.len();
+
+        distinct.clear();
+        let mut num_b = 0usize;
+        for &rb in rem_b.iter().step_by(step_b).take(MAX_SAMPLES) {
+            let raw = match right_dense {
+                Some(d) => d.cell(cb, rb).unwrap_or(""),
+                None => right.cell(cb, rb).unwrap_or(""),
+            };
+            if let Some(v) = parse_finite_f64_sort_key(raw) {
+                num_b += 1;
+                distinct.insert(v.to_bits());
+            }
+        }
+        if num_b == 0 {
+            continue;
+        }
+        let dist_b = distinct.len();
+
+        let min_cov = num_a.min(num_b);
+        let good_cov = min_cov.saturating_mul(2) >= sample_cap;
+        let score = (good_cov, dist_a.saturating_add(dist_b), min_cov);
+        if best_score.is_none_or(|prev| score > prev) {
+            best_score = Some(score);
+            best_pair = Some((ca, cb));
+        }
+    }
+
+    best_pair
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pending_rows_with_epsilon<F>(
+    left: &dyn TableView,
+    right: &dyn TableView,
+    left_dense: Option<&DenseTable>,
+    right_dense: Option<&DenseTable>,
+    common_cols: &[(usize, usize)],
+    rem_a: &[usize],
+    rem_b: &[usize],
+    eps: f64,
+    ordered: bool,
+    check_rows_eq: &F,
+    row_a_to_b: &mut [Option<usize>],
+    row_b_to_a: &mut [Option<usize>],
+    pending_a: &mut usize,
+    pending_b: &mut usize,
+) where
+    F: Fn(usize, usize) -> bool,
+{
+    const DENSE_ALL_PAIRS_LIMIT: usize = 250_000;
+    const KUHN_STEP_BUDGET: usize = 2_000_000;
+
+    if rem_a.is_empty() || rem_b.is_empty() || eps.is_nan() || eps < 0.0 {
+        return;
+    }
+
+    if rem_a.len().saturating_mul(rem_b.len()) <= DENSE_ALL_PAIRS_LIMIT {
+        if !ordered {
+            let mut adj: Vec<Vec<usize>> = Vec::with_capacity(rem_a.len());
+            for &ra in rem_a {
+                let mut neighbors = Vec::new();
+                for (ib, &rb) in rem_b.iter().enumerate() {
+                    if check_rows_eq(ra, rb) {
+                        neighbors.push(ib);
+                    }
+                }
+                adj.push(neighbors);
+            }
+
+            let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
+            let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
+            let mut stamp = 0usize;
+            let mut step_budget = KUHN_STEP_BUDGET;
+
+            for ia in 0..rem_a.len() {
+                if adj[ia].is_empty() || step_budget == 0 {
+                    continue;
+                }
+                stamp = stamp.saturating_add(1);
+                let _ = kuhn_augment_dfs(
+                    ia,
+                    &adj,
+                    &mut match_b,
+                    &mut visited_b,
+                    stamp,
+                    &mut step_budget,
+                );
+            }
+
+            for (ib, maybe_ia) in match_b.into_iter().enumerate() {
+                if let Some(ia) = maybe_ia {
+                    let ra = rem_a[ia];
+                    let rb = rem_b[ib];
+                    if let (Some(sa), Some(sb)) = (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb)) {
+                        *sa = Some(rb);
+                        *sb = Some(ra);
+                        *pending_a = pending_a.saturating_sub(1);
+                        *pending_b = pending_b.saturating_sub(1);
+                    }
+                }
+            }
+        } else {
+            let mut deg_a = vec![0u32; rem_a.len()];
+            let mut first_b_for_a = vec![0usize; rem_a.len()];
+            let mut deg_b = vec![0u32; rem_b.len()];
+
+            for (ia, &ra) in rem_a.iter().enumerate() {
+                for (ib, &rb) in rem_b.iter().enumerate() {
+                    if check_rows_eq(ra, rb) {
+                        deg_a[ia] = deg_a[ia].saturating_add(1);
+                        first_b_for_a[ia] = ib;
+                        deg_b[ib] = deg_b[ib].saturating_add(1);
+                    }
+                }
+            }
+
+            for (ia, &ra) in rem_a.iter().enumerate() {
+                if deg_a[ia] == 1 {
+                    let ib = first_b_for_a[ia];
+                    if deg_b[ib] == 1 {
+                        let rb = rem_b[ib];
+                        if let (Some(sa), Some(sb)) =
+                            (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                        {
+                            *sa = Some(rb);
+                            *sb = Some(ra);
+                            *pending_a = pending_a.saturating_sub(1);
+                            *pending_b = pending_b.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Large path (`rem_a.len() * rem_b.len() > 250_000`): O(N log N) sorted numeric window
+    // candidate generator feeding unique matching (ordered) or greedy + bounded Kuhn (unordered).
+    let Some((pivot_ca, pivot_cb)) = select_numeric_pivot_col(
+        left,
+        right,
+        left_dense,
+        right_dense,
+        common_cols,
+        rem_a,
+        rem_b,
+    ) else {
+        return;
+    };
+
+    let mut num_a: Vec<(f64, usize)> = Vec::with_capacity(rem_a.len());
+    for (ia, &ra) in rem_a.iter().enumerate() {
+        let raw = match left_dense {
+            Some(d) => d.cell(pivot_ca, ra).unwrap_or(""),
+            None => left.cell(pivot_ca, ra).unwrap_or(""),
+        };
+        if let Some(v) = parse_finite_f64_sort_key(raw) {
+            num_a.push((v, ia));
+        }
+    }
+    let mut num_b: Vec<(f64, usize)> = Vec::with_capacity(rem_b.len());
+    for (ib, &rb) in rem_b.iter().enumerate() {
+        let raw = match right_dense {
+            Some(d) => d.cell(pivot_cb, rb).unwrap_or(""),
+            None => right.cell(pivot_cb, rb).unwrap_or(""),
+        };
+        if let Some(v) = parse_finite_f64_sort_key(raw) {
+            num_b.push((v, ib));
+        }
+    }
+    if num_a.is_empty() || num_b.is_empty() {
+        return;
+    }
+
+    num_a.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    num_b.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+    if ordered {
+        const MAX_UNIQUE_SCAN: usize = 256;
+
+        let mut only_b: Vec<Option<usize>> = vec![None; rem_a.len()];
+        let mut candidate_b_flags = vec![false; rem_b.len()];
+        let mut win_lo = 0usize;
+        let mut win_hi = 0usize;
+
+        for &(va, ia) in &num_a {
+            let (lo_bound, hi_bound) = epsilon_window_bounds(va, eps);
+            while win_lo < num_b.len() && num_b[win_lo].0 < lo_bound {
+                win_lo += 1;
+            }
+            if win_hi < win_lo {
+                win_hi = win_lo;
+            }
+            while win_hi < num_b.len() && num_b[win_hi].0 <= hi_bound {
+                win_hi += 1;
+            }
+
+            let ra = rem_a[ia];
+            let mut found: Option<usize> = None;
+            let mut ambiguous = false;
+            for (scanned, &(_, ib)) in num_b[win_lo..win_hi].iter().enumerate() {
+                if scanned >= MAX_UNIQUE_SCAN {
+                    ambiguous = true;
+                    break;
+                }
+                if check_rows_eq(ra, rem_b[ib]) {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(ib);
+                }
+            }
+
+            if !ambiguous {
+                if let Some(ib) = found {
+                    only_b[ia] = Some(ib);
+                    candidate_b_flags[ib] = true;
+                }
+            }
+        }
+
+        let mut a_lo = 0usize;
+        let mut a_hi = 0usize;
+        for &(vb, ib) in &num_b {
+            let (lo_bound, hi_bound) = epsilon_window_bounds(vb, eps);
+            while a_lo < num_a.len() && num_a[a_lo].0 < lo_bound {
+                a_lo += 1;
+            }
+            if a_hi < a_lo {
+                a_hi = a_lo;
+            }
+            while a_hi < num_a.len() && num_a[a_hi].0 <= hi_bound {
+                a_hi += 1;
+            }
+            if !candidate_b_flags[ib] {
+                continue;
+            }
+
+            let rb = rem_b[ib];
+            let mut found_a: Option<usize> = None;
+            let mut ambiguous = false;
+            for (scanned, &(_, ia)) in num_a[a_lo..a_hi].iter().enumerate() {
+                if scanned >= MAX_UNIQUE_SCAN {
+                    ambiguous = true;
+                    break;
+                }
+                if check_rows_eq(rem_a[ia], rb) {
+                    if found_a.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found_a = Some(ia);
+                }
+            }
+
+            if !ambiguous {
+                if let Some(ia) = found_a {
+                    if only_b[ia] == Some(ib) {
+                        let ra = rem_a[ia];
+                        if let (Some(sa), Some(sb)) =
+                            (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb))
+                        {
+                            if sa.is_none() && sb.is_none() {
+                                *sa = Some(rb);
+                                *sb = Some(ra);
+                                *pending_a = pending_a.saturating_sub(1);
+                                *pending_b = pending_b.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const MAX_DEGREE: usize = 64;
+        const MAX_WINDOW_SCAN: usize = 128;
+
+        let mut match_b: Vec<Option<usize>> = vec![None; rem_b.len()];
+        let mut matched_a = vec![false; rem_a.len()];
+
+        // Phase 1: Sorted monotonic greedy pre-match (provably maximum-cardinality on 1D interval graphs).
+        let mut win_lo = 0usize;
+        let mut win_hi = 0usize;
+        let mut free_ptr = 0usize;
+        for &(va, ia) in &num_a {
+            let (lo_bound, hi_bound) = epsilon_window_bounds(va, eps);
+            while win_lo < num_b.len() && num_b[win_lo].0 < lo_bound {
+                win_lo += 1;
+            }
+            if win_hi < win_lo {
+                win_hi = win_lo;
+            }
+            while win_hi < num_b.len() && num_b[win_hi].0 <= hi_bound {
+                win_hi += 1;
+            }
+            if free_ptr < win_lo {
+                free_ptr = win_lo;
+            }
+            while free_ptr < win_hi && match_b[num_b[free_ptr].1].is_some() {
+                free_ptr += 1;
+            }
+
+            let ra = rem_a[ia];
+            let mut scanned = 0usize;
+            for &(_, ib) in &num_b[free_ptr..win_hi] {
+                if match_b[ib].is_some() {
+                    continue;
+                }
+                scanned += 1;
+                if check_rows_eq(ra, rem_b[ib]) {
+                    match_b[ib] = Some(ia);
+                    matched_a[ia] = true;
+                    break;
+                }
+                if scanned >= MAX_WINDOW_SCAN {
+                    break;
+                }
+            }
+        }
+
+        // Phase 2: If both sides still have unmatched numeric rows (e.g. multi-column constraints),
+        // build bounded per-row sparse adjacency lists and run step-budgeted Kuhn augmentation.
+        let has_unmatched_a = num_a.iter().any(|&(_, ia)| !matched_a[ia]);
+        let has_unmatched_b = num_b.iter().any(|&(_, ib)| match_b[ib].is_none());
+        if has_unmatched_a && has_unmatched_b {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); rem_a.len()];
+            win_lo = 0;
+            win_hi = 0;
+            for &(va, ia) in &num_a {
+                let (lo_bound, hi_bound) = epsilon_window_bounds(va, eps);
+                while win_lo < num_b.len() && num_b[win_lo].0 < lo_bound {
+                    win_lo += 1;
+                }
+                if win_hi < win_lo {
+                    win_hi = win_lo;
+                }
+                while win_hi < num_b.len() && num_b[win_hi].0 <= hi_bound {
+                    win_hi += 1;
+                }
+                if win_lo >= win_hi {
+                    continue;
+                }
+
+                let (scan_lo, scan_hi) = if win_hi - win_lo <= MAX_WINDOW_SCAN {
+                    (win_lo, win_hi)
+                } else {
+                    let mid = win_lo + num_b[win_lo..win_hi].partition_point(|x| x.0 < va);
+                    let half = MAX_WINDOW_SCAN / 2;
+                    let s_lo = mid.saturating_sub(half).max(win_lo);
+                    let s_hi = s_lo.saturating_add(MAX_WINDOW_SCAN).min(win_hi);
+                    let s_lo = s_hi.saturating_sub(MAX_WINDOW_SCAN).max(win_lo);
+                    (s_lo, s_hi)
+                };
+
+                let ra = rem_a[ia];
+                let neighbors = &mut adj[ia];
+                for &(_, ib) in &num_b[scan_lo..scan_hi] {
+                    if check_rows_eq(ra, rem_b[ib]) {
+                        neighbors.push(ib);
+                        if neighbors.len() >= MAX_DEGREE {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut visited_b: Vec<usize> = vec![0; rem_b.len()];
+            let mut stamp = 0usize;
+            let mut step_budget = KUHN_STEP_BUDGET;
+            for &(_, ia) in &num_a {
+                if matched_a[ia] || adj[ia].is_empty() || step_budget == 0 {
+                    continue;
+                }
+                stamp = stamp.saturating_add(1);
+                if kuhn_augment_dfs(
+                    ia,
+                    &adj,
+                    &mut match_b,
+                    &mut visited_b,
+                    stamp,
+                    &mut step_budget,
+                ) {
+                    matched_a[ia] = true;
+                }
+            }
+        }
+
+        for (ib, maybe_ia) in match_b.into_iter().enumerate() {
+            if let Some(ia) = maybe_ia {
+                let ra = rem_a[ia];
+                let rb = rem_b[ib];
+                if let (Some(sa), Some(sb)) = (row_a_to_b.get_mut(ra), row_b_to_a.get_mut(rb)) {
+                    if sa.is_none() && sb.is_none() {
+                        *sa = Some(rb);
+                        *sb = Some(ra);
+                        *pending_a = pending_a.saturating_sub(1);
+                        *pending_b = pending_b.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn kuhn_augment_dfs(

@@ -380,8 +380,11 @@ impl WorkbookDiffReport {
         let mut out = String::with_capacity(512);
         out.push_str("<div class=\"sheetsense-workbook\">\n");
         for sheet in visible {
-            let escaped_name = escape_html(sheet.name());
-            let escaped_badge = escape_html(&sheet.status_badge_text());
+            let safe_name = sanitize_inline_text(sheet.name());
+            let badge_text = sheet.status_badge_text();
+            let safe_badge = sanitize_inline_text(&badge_text);
+            let escaped_name = escape_html(&safe_name);
+            let escaped_badge = escape_html(&safe_badge);
             out.push_str("<section class=\"sheetsense-sheet\" data-sheet=\"");
             out.push_str(&escaped_name);
             out.push_str("\" data-status=\"");
@@ -407,7 +410,8 @@ impl WorkbookDiffReport {
 
     /// Renders a complete standalone HTML5 document for the workbook diff with custom [`HtmlOptions`].
     pub fn render_html_page_with_options(&self, html_opts: &HtmlOptions) -> String {
-        let escaped_title = escape_html(&html_opts.title);
+        let safe_title = sanitize_inline_text(&html_opts.title);
+        let escaped_title = escape_html(&safe_title);
         let fragment = self.render_html_fragment_with_options(html_opts);
 
         let mut page = String::with_capacity(fragment.len().saturating_add(2560));
@@ -452,10 +456,13 @@ impl WorkbookDiffReport {
             if idx > 0 {
                 out.push('\n');
             }
+            let safe_name = sanitize_inline_text(sheet.name());
+            let badge_text = sheet.status_badge_text();
+            let safe_badge = sanitize_inline_text(&badge_text);
             out.push_str("### ");
-            out.push_str(&escape_markdown_cell(sheet.name()));
+            out.push_str(&escape_markdown_cell(&safe_name));
             out.push_str(" (");
-            out.push_str(&escape_markdown_cell(&sheet.status_badge_text()));
+            out.push_str(&escape_markdown_cell(&safe_badge));
             out.push_str(")\n\n");
             out.push_str(&sheet.report().render_markdown_with_options(md_opts));
         }
@@ -683,6 +690,8 @@ pub(crate) fn try_diff_workbooks(
     new_wb: Option<&WorkbookData>,
     options: &CompareOptions,
 ) -> Result<WorkbookDiffReport, SheetSenseError> {
+    crate::validate_sdk_options(options)?;
+
     let old_sheets: &[WorkbookSheet] = old_wb.map_or(&[], |wb| wb.sheets.as_slice());
     let new_sheets: &[WorkbookSheet] = new_wb.map_or(&[], |wb| wb.sheets.as_slice());
 

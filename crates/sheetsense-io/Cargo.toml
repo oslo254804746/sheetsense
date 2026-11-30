@@ -9,10 +9,13 @@ description = "CSV/TSV (UTF-8/BOM/UTF-16/GB18030) and multi-format Excel IO pars
 
 [dependencies]
 sheetsense-core.workspace = true
+rustc-hash.workspace = true
 thiserror.workspace = true
 csv.workspace = true
 encoding_rs.workspace = true
 calamine.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 rust_xlsxwriter.workspace = true

@@ -63,8 +63,72 @@ pub struct DecodeOutcome<'a> {
     pub had_errors: bool,
 }
 
+/// Inspects the valid UTF-8 prefix preceding `utf8_err` to distinguish genuine GBK/GB18030
+/// files from BOM-less UTF-8 files that were truncated at EOF or corrupted/mixed mid-stream.
+fn prefix_utf8_stats(prefix_bytes: &[u8]) -> (usize, usize, bool, bool) {
+    let Ok(prefix) = std::str::from_utf8(prefix_bytes) else {
+        return (0, 0, false, false);
+    };
+    let mut mb34 = 0usize;
+    let mut mb2_text = 0usize;
+    let mut has_80_a0 = false;
+    let mut first_non_ascii_byte: Option<usize> = None;
+
+    for (byte_idx, ch) in prefix.char_indices() {
+        let len = ch.len_utf8();
+        if len >= 2 {
+            if first_non_ascii_byte.is_none() {
+                first_non_ascii_byte = Some(byte_idx);
+            }
+            if len >= 3 {
+                mb34 += 1;
+            } else {
+                let cp = ch as u32;
+                // Common European / Greek / Cyrillic 2-byte UTF-8 scripts (excludes combining marks
+                // and random punctuation where accidental GBK byte pairs frequently land).
+                if (0x00A0..=0x024F).contains(&cp) || (0x0370..=0x052F).contains(&cp) {
+                    mb2_text += 1;
+                }
+            }
+            if !has_80_a0 {
+                let mut enc_buf = [0u8; 4];
+                let ch_bytes = ch.encode_utf8(&mut enc_buf).as_bytes();
+                if ch_bytes.iter().any(|&b| (0x80..=0xA0).contains(&b)) {
+                    has_80_a0 = true;
+                }
+            }
+            if mb34 >= 4 {
+                return (mb34, mb2_text, has_80_a0, false);
+            }
+        }
+    }
+
+    let gb_prefix_suspect = if (mb34 >= 1 || mb2_text >= 1) && !has_80_a0 {
+        if let Some(start) = first_non_ascii_byte {
+            // Inspect a bounded window (<= 4 KiB) from the first non-ASCII byte so huge prefixes
+            // never allocate an unbounded temporary buffer.
+            let mut end = start.saturating_add(4096).min(prefix_bytes.len());
+            while end > start && !prefix.is_char_boundary(end) {
+                end -= 1;
+            }
+            let sample = &prefix_bytes[start..end];
+            let (gb_text, gb_err) = encoding_rs::GB18030.decode_without_bom_handling(sample);
+            gb_err
+                || gb_text
+                    .chars()
+                    .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    (mb34, mb2_text, has_80_a0, gb_prefix_suspect)
+}
+
 /// Decodes raw bytes with automatic encoding detection while reporting `had_errors` whenever
-/// replacement characters or odd trailing UTF-16 bytes were encountered.
+/// replacement characters, truncated UTF-8/UTF-16 sequences, or corrupted UTF-8 bytes were encountered.
 pub fn decode_bytes_checked(bytes: &[u8]) -> DecodeOutcome<'_> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         if let Ok(s) = std::str::from_utf8(rest) {
@@ -102,15 +166,53 @@ pub fn decode_bytes_checked(bytes: &[u8]) -> DecodeOutcome<'_> {
         };
     }
 
-    if let Ok(s) = std::str::from_utf8(bytes) {
+    let utf8_err = match std::str::from_utf8(bytes) {
+        Ok(s) => {
+            return DecodeOutcome {
+                text: Cow::Borrowed(s),
+                encoding: DetectedEncoding::Utf8,
+                had_errors: false,
+            };
+        }
+        Err(err) => err,
+    };
+
+    // Valid UTF-8 prefix truncated mid-character right at EOF (`error_len().is_none()`):
+    // do not silently fall back to GB18030 (which can decode trailing `0xE4 0xB8` as "涓"
+    // with `had_errors == false`, turning the whole file into mojibake under `--strict-encoding`).
+    if utf8_err.error_len().is_none() {
+        let (text, _) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
         return DecodeOutcome {
-            text: Cow::Borrowed(s),
+            text,
             encoding: DetectedEncoding::Utf8,
-            had_errors: false,
+            had_errors: true,
+        };
+    }
+
+    let (mb34, mb2_text, has_80_a0, gb_prefix_suspect) =
+        prefix_utf8_stats(&bytes[..utf8_err.valid_up_to()]);
+    let strong_utf8_prefix = mb34 >= 4
+        || (mb34 >= 2 && (has_80_a0 || gb_prefix_suspect))
+        || (mb2_text >= 3 && (has_80_a0 || gb_prefix_suspect));
+    if strong_utf8_prefix {
+        let (text, _) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
+        return DecodeOutcome {
+            text,
+            encoding: DetectedEncoding::Utf8,
+            had_errors: true,
         };
     }
 
     let (text, had_errors) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
+    if had_errors && (mb34 >= 1 || mb2_text >= 1) && (has_80_a0 || gb_prefix_suspect) {
+        let (u8_text, _) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
+        return DecodeOutcome {
+            text: u8_text,
+            encoding: DetectedEncoding::Utf8,
+            had_errors: true,
+        };
+    }
+
     DecodeOutcome {
         text,
         encoding: DetectedEncoding::Gb18030,
@@ -308,5 +410,79 @@ mod tests {
             .expect("valid GBK under strict GB18030");
         assert_eq!(gb_strict.text, expected);
         assert!(!gb_strict.had_errors);
+    }
+
+    #[test]
+    fn test_n10_bomless_truncated_and_mixed_utf8_rejected_under_strict_auto() {
+        // Case 69: BOM-less UTF-8 Chinese CSV truncated mid-character at EOF (`0xE4 0xB8`).
+        let base = "id,名称\n1,中文\n2,数据\n3,中";
+        let full_bytes = base.as_bytes();
+        let trunc_eof = &full_bytes[..full_bytes.len() - 1]; // ends with 0xE4 0xB8
+
+        let checked = decode_bytes_checked(trunc_eof);
+        assert_eq!(checked.encoding, DetectedEncoding::Utf8);
+        assert!(checked.had_errors);
+        assert!(checked.text.starts_with("id,名称\n1,中文\n2,数据\n3,"));
+        assert!(checked.text.contains('\u{FFFD}'));
+        assert!(matches!(
+            decode_bytes_with_encoding(trunc_eof, TextEncoding::Auto, true),
+            Err(IoError::EncodingError { ref encoding, .. }) if encoding == "UTF-8"
+        ));
+
+        // ASCII prefix + truncated UTF-8 sequence right at EOF (`error_len().is_none()`).
+        let ascii_trunc = b"a,b\n\xE4\xB8";
+        let checked_ascii = decode_bytes_checked(ascii_trunc);
+        assert_eq!(checked_ascii.encoding, DetectedEncoding::Utf8);
+        assert!(checked_ascii.had_errors);
+        assert!(decode_bytes_with_encoding(ascii_trunc, TextEncoding::Auto, true).is_err());
+
+        // Truncated UTF-8 sequence followed by LF before EOF.
+        let mut trunc_mid = "名称,值\n中文,1\n".as_bytes().to_vec();
+        trunc_mid.extend_from_slice(&[0xE4, 0xB8, b'\n']);
+        let checked_mid = decode_bytes_checked(&trunc_mid);
+        assert_eq!(checked_mid.encoding, DetectedEncoding::Utf8);
+        assert!(checked_mid.had_errors);
+        assert!(checked_mid.text.starts_with("名称,值\n中文,1\n"));
+        assert!(decode_bytes_with_encoding(&trunc_mid, TextEncoding::Auto, true).is_err());
+
+        // Mixed UTF-8 body + GBK tail (GB18030 alone reports `had_errors == false`, producing mojibake).
+        let mut mixed = "id,名称\n1,中文\n2,".as_bytes().to_vec();
+        mixed.extend_from_slice(&encoding_rs::GB18030.encode("中文\n").0);
+        let checked_mixed = decode_bytes_checked(&mixed);
+        assert_eq!(checked_mixed.encoding, DetectedEncoding::Utf8);
+        assert!(checked_mixed.had_errors);
+        assert!(decode_bytes_with_encoding(&mixed, TextEncoding::Auto, true).is_err());
+
+        // Genuine GBK and GB18030 (including 4-byte extension sequences) must continue to pass strict Auto!
+        let gbk_real = encoding_rs::GB18030
+            .encode("id,名称,状态,时间\n1,中文,正常,上午\n2,数据,完成,下午\n")
+            .0;
+        let gbk_ok = decode_bytes_with_encoding(&gbk_real, TextEncoding::Auto, true)
+            .expect("genuine GBK must pass Auto + strict");
+        assert_eq!(gbk_ok.encoding, DetectedEncoding::Gb18030);
+        assert!(!gbk_ok.had_errors);
+        assert!(gbk_ok.text.contains("名称,状态,时间"));
+
+        // Case 22 style 4-byte GB18030 extension sequence (`95 32 82 36`).
+        let mut gb18030_ext = encoding_rs::GB18030
+            .encode("id,名称\n1,扩展")
+            .0
+            .into_owned();
+        gb18030_ext.extend_from_slice(&[0x95, 0x32, 0x82, 0x36, b'\r', b'\n']);
+        let gb_ext_ok = decode_bytes_with_encoding(&gb18030_ext, TextEncoding::Auto, true)
+            .expect("genuine 4-byte GB18030 must pass Auto + strict");
+        assert_eq!(gb_ext_ok.encoding, DetectedEncoding::Gb18030);
+        assert!(!gb_ext_ok.had_errors);
+
+        // Corrupted GB18030 tail still reports GB18030 encoding error in strict mode.
+        let mut bad_gb = encoding_rs::GB18030
+            .encode("id,名称\n1,中文\n3,")
+            .0
+            .into_owned();
+        bad_gb.extend_from_slice(&[0x81, b'\n']);
+        let bad_gb_out = decode_bytes_checked(&bad_gb);
+        assert_eq!(bad_gb_out.encoding, DetectedEncoding::Gb18030);
+        assert!(bad_gb_out.had_errors);
+        assert!(decode_bytes_with_encoding(&bad_gb, TextEncoding::Auto, true).is_err());
     }
 }
