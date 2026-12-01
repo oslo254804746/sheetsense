@@ -1,6 +1,7 @@
 # SheetSense
 
 [![CI](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml/badge.svg)](https://github.com/oslo254804746/sheetsense/actions/workflows/ci.yml)
+[![Playground](https://img.shields.io/badge/Playground-WASM%20在线体验-0f766e?logo=webassembly&logoColor=white)](https://oslo254804746.github.io/sheetsense-demo/)
 [![Crates.io](https://img.shields.io/crates/v/sheetsense.svg)](https://crates.io/crates/sheetsense)
 [![Docs.rs](https://docs.rs/sheetsense/badge.svg)](https://docs.rs/sheetsense)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
@@ -10,8 +11,27 @@
 
 与基于文本行的传统 `diff` 不同，SheetSense 在二维表格语义层执行**四阶段行列联合对齐**。面对插删行、插删列、列重命名、重复列名、游戏配置表（Luban `##` 多行冻结表头）、工作表重命名/重排以及整块行/列跨区移动时，仅精准高亮真正发生变化的单元格，彻底消除整片错位标红噪音。
 
+- 🌐 **在线交互工作台（WASM Playground）**：**[https://oslo254804746.github.io/sheetsense-demo/](https://oslo254804746.github.io/sheetsense-demo/)**（[示例源码仓库](https://github.com/oslo254804746/sheetsense-demo)）
 - 📘 **详细使用指南与 SDK 手册**：[docs/usage.md](https://github.com/oslo254804746/sheetsense/blob/main/docs/usage.md)
 - 📐 **架构与四阶段对齐算法规格书**：[docs/sheetsense-spec.md](https://github.com/oslo254804746/sheetsense/blob/main/docs/sheetsense-spec.md)
+
+---
+
+## 在线交互工作台与效果预览（WASM Playground）
+
+无需安装任何本地环境，直接打开 **[SheetSense Playground](https://oslo254804746.github.io/sheetsense-demo/)** 即可拖拽两个 `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` / `.tsv` 文件体验毫秒级结构化比对（100% 在浏览器本地 Web Worker + WebAssembly 线性内存中完成解析与对齐，**敏感业务表格零上传**）。
+
+### 1. 合并差异视图（多 Sheet 重命名配对 + Luban 多行冻结表头 + 列重命名 + 字符级高亮）
+
+![SheetSense Playground — 合并差异视图](docs/assets/playground-unified.png)
+
+### 2. 双栏并排同步视图（`SideBySideGrid` 左右物理坐标对照 + 跨区移动追踪）
+
+![SheetSense Playground — 双栏并排视图](docs/assets/playground-split.png)
+
+### 3. 实时参数调优与深色主题（显式主键 `-k` / 忽略列 `-I` / 浮点容差 `ε` / 空白符 `␣` 可视化）
+
+![SheetSense Playground — 参数调优与深色主题](docs/assets/playground-params-dark.png)
 
 ---
 
@@ -82,11 +102,13 @@ sheetsense --help
 sheetsense = "0.1"
 ```
 
-> 若在 `wasm32-unknown-unknown` 等纯内存环境只需核心对齐算法，可单独引入 `sheetsense-core`：
-> ```toml
-> [dependencies]
-> sheetsense-core = "0.1"
-> ```
+> **WebAssembly（`wasm32-unknown-unknown`）接入**：
+> - 若需在浏览器本地完整解析 `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv` 并渲染 HTML / Markdown / JSON（同 [Playground](https://oslo254804746.github.io/sheetsense-demo/)），关闭默认的 `rayon` 多线程特性即可直接编译至 WASM：
+>   ```toml
+>   [dependencies]
+>   sheetsense = { version = "0.1", default-features = false, features = ["serde"] }
+>   ```
+> - 若仅需零 IO 的四阶段内存矩阵对齐内核，也可单独引入 `sheetsense-core = "0.1"`。
 
 ---
 

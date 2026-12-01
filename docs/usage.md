@@ -1,6 +1,8 @@
 # SheetSense 使用指南与 SDK 集成手册
 
-本文档提供 `SheetSense` 命令行工具（`sheetsense-cli`）、Git 外部差异驱动集成、Rust 高层门面 SDK（`sheetsense`）以及零 IO 内核（`sheetsense-core`）的完整用法参考。
+本文档提供 `SheetSense` 命令行工具（`sheetsense-cli`）、Git 外部差异驱动集成、Rust 高层门面 SDK（`sheetsense`）以及浏览器 WebAssembly / 零 IO 内核接入的完整用法参考。
+
+> 🌐 **在线交互示例页**：[https://oslo254804746.github.io/sheetsense-demo/](https://oslo254804746.github.io/sheetsense-demo/)（完整 Vite + TypeScript + Rust WASM 工程参考见 [sheetsense-demo](https://github.com/oslo254804746/sheetsense-demo)）。
 
 ---
 
@@ -11,7 +13,7 @@
 3. [Git External Diff Driver 深度集成](#3-git-external-diff-driver-深度集成)
 4. [输出格式与 Highlighter 符号说明](#4-输出格式与-highlighter-符号说明)
 5. [Rust SDK 详细用法（`sheetsense`）](#5-rust-sdk-详细用法sheetsense)
-6. [纯内存 / WASM 零拷贝接入（`sheetsense-core`）](#6-纯内存--wasm-零拷贝接入sheetsense-core)
+6. [WebAssembly 与纯内存零拷贝接入](#6-webassembly-与纯内存零拷贝接入)
 
 ---
 
@@ -238,7 +240,35 @@ fn diff_workbooks(
 
 ---
 
-## 6. 纯内存 / WASM 零拷贝接入（`sheetsense-core`）
+## 6. WebAssembly 与纯内存零拷贝接入
+
+### 6.1 浏览器全功能 WASM 接入（支持本地解析 `.xlsx` / `.xls` / `.xlsb` / `.ods` / `.csv`）
+
+高层门面库 `sheetsense`（包含 `sheetsense-io` 全格式 Excel/CSV 流式解析与 `sheetsense-render` 多格式渲染器）只需关闭默认的 `rayon` 多线程特性，即可零改动编译至 `wasm32-unknown-unknown`（完整线上工程参见 [SheetSense Playground](https://oslo254804746.github.io/sheetsense-demo/) 与 [sheetsense-demo](https://github.com/oslo254804746/sheetsense-demo)）：
+
+```toml
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sheetsense = { version = "0.1", default-features = false, features = ["serde"] }
+wasm-bindgen = "0.2"
+```
+
+```rust,ignore
+use sheetsense::SheetSense;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub fn diff_excel_to_html(old_xlsx: &[u8], new_xlsx: &[u8]) -> Result<String, JsValue> {
+    let report = SheetSense::builder()
+        .diff_excel_bytes(Some(old_xlsx), Some(new_xlsx))
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(report.render_html_fragment())
+}
+```
+
+### 6.2 自定义内存矩阵零拷贝接入（`sheetsense-core`）
 
 如果你已有自己的内存表格结构（如 Polars / Arrow 封装或前端 WASM 内存矩阵），只需为你的类型实现 3 个方法的 `TableView` trait 即可直接调用核心引擎，无需转换为 `DenseTable`：
 
